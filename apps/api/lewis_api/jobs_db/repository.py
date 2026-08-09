@@ -38,14 +38,21 @@ async def upsert_jobs(session: AsyncSession, rows: list[dict]) -> int:
 
     Facet columns are deliberately untouched on conflict so a re-fetch never
     discards existing tags.
+
+    `rows` is deduped by `url` first, keeping the last occurrence. Postgres
+    forbids a single `ON CONFLICT DO UPDATE` statement from affecting the same
+    row twice, so duplicate URLs within one call (pagination overlap, or two
+    `external_id`s that normalize to the same URL) would otherwise raise
+    `CardinalityViolationError`.
     """
     if not rows:
         return 0
+    deduped = list({r["url"]: r for r in rows}.values())
     now = datetime.now(UTC)
     stmt = insert(Job).values(
         [
             {**r, "first_seen_at": now, "last_seen_at": now, "is_open": True}
-            for r in rows
+            for r in deduped
         ]
     )
     stmt = stmt.on_conflict_do_update(
@@ -60,7 +67,7 @@ async def upsert_jobs(session: AsyncSession, rows: list[dict]) -> int:
     )
     await session.execute(stmt)
     await session.commit()
-    return len(rows)
+    return len(deduped)
 
 
 async def close_missing(
