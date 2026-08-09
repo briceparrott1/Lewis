@@ -1,5 +1,8 @@
 # tests/agent/test_classify.py
-from lewis_api.agent.classify import INTENTS, classify
+import logging
+
+from lewis_api.agent import taxonomy
+from lewis_api.agent.classify import INTENTS, _clean_stated, _schema, classify
 
 
 class FakeLLM:
@@ -107,3 +110,41 @@ async def test_partial_values_keeps_valid_and_drops_field_if_none_survive():
     out = await classify("x", {}, llm)
     assert out["prefs_stated"]["role_family"]["values"] == ["ml_engineering"]
     assert "industry" not in out["prefs_stated"]
+
+
+def test_schema_constrains_enum_backed_fields_to_taxonomy():
+    props = _schema()["properties"]["prefs_stated"]["properties"]
+    enum_fields = {
+        "role_family": taxonomy.ROLE_FAMILIES,
+        "work_mode": taxonomy.WORK_MODES,
+        "seniority": taxonomy.SENIORITY,
+        "skill_tags": taxonomy.SKILLS,
+        "industry": taxonomy.INDUSTRIES,
+    }
+    for field, vocab in enum_fields.items():
+        items = props[field]["properties"]["values"]["items"]
+        assert items == {"type": "string", "enum": sorted(vocab)}
+
+    # locations is deliberately free text — no enum constraint.
+    location_items = props["locations"]["properties"]["values"]["items"]
+    assert location_items == {"type": "string"}
+
+
+def test_clean_stated_drops_and_logs_human_readable_role_family(caplog):
+    # The exact real-world payload from the live smoke test: the model wrote
+    # the human-readable form instead of the taxonomy token.
+    stated = {
+        "role_family": {"values": ["backend engineering"], "strength": "hard"},
+        "locations": {"values": ["San Francisco"], "strength": "hard"},
+        "seniority": {"values": ["senior"], "strength": "hard"},
+    }
+    with caplog.at_level(logging.WARNING):
+        out = _clean_stated(stated)
+
+    assert "role_family" not in out
+    assert out["locations"]["values"] == ["San Francisco"]
+    assert out["seniority"]["values"] == ["senior"]
+    assert any(
+        "role_family" in r.getMessage() and "backend engineering" in r.getMessage()
+        for r in caplog.records
+    )

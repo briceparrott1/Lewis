@@ -7,8 +7,23 @@ branching decision unit-testable.
 """
 
 import json
+import logging
 
 from lewis_api.agent import prefs_model, taxonomy
+
+logger = logging.getLogger(__name__)
+
+# Preference fields backed by a closed taxonomy. `locations` is deliberately
+# absent — city names are free text, not vocabulary-constrained. Shared
+# between the schema (the primary constraint) and _clean_stated (the
+# backstop for a model that ignores the enum, or a malformed response shape).
+_FIELD_VOCAB = {
+    "role_family": taxonomy.ROLE_FAMILIES,
+    "work_mode": taxonomy.WORK_MODES,
+    "seniority": taxonomy.SENIORITY,
+    "skill_tags": taxonomy.SKILLS,
+    "industry": taxonomy.INDUSTRIES,
+}
 
 INTENTS = (
     "state_preferences",
@@ -39,11 +54,15 @@ _SYSTEM = (
 )
 
 
-def _pref_entry_schema() -> dict:
+def _pref_entry_schema(field: str) -> dict:
+    values_schema: dict = {"type": "string"}
+    vocab = _FIELD_VOCAB.get(field)
+    if vocab is not None:
+        values_schema["enum"] = sorted(vocab)
     return {
         "type": "object",
         "properties": {
-            "values": {"type": "array", "items": {"type": "string"}},
+            "values": {"type": "array", "items": values_schema},
             "strength": {"type": "string", "enum": ["hard", "soft"]},
         },
         "required": ["values", "strength"],
@@ -59,7 +78,8 @@ def _schema() -> dict:
             "prefs_stated": {
                 "type": "object",
                 "properties": {
-                    field: _pref_entry_schema() for field in prefs_model.PREF_FIELDS
+                    field: _pref_entry_schema(field)
+                    for field in prefs_model.PREF_FIELDS
                 },
             },
             "prefs_retracted": {
@@ -72,14 +92,13 @@ def _schema() -> dict:
 
 
 def _clean_stated(stated: dict) -> dict:
-    """Drop unknown fields, and constrain enum-backed fields to the taxonomy."""
-    allowed_values = {
-        "role_family": taxonomy.ROLE_FAMILIES,
-        "work_mode": taxonomy.WORK_MODES,
-        "seniority": taxonomy.SENIORITY,
-        "skill_tags": taxonomy.SKILLS,
-        "industry": taxonomy.INDUSTRIES,
-    }
+    """Drop unknown fields, and constrain enum-backed fields to the taxonomy.
+
+    The schema already forces the model to pick a legal token for
+    enum-backed fields; this is the backstop for a model that ignores the
+    enum, or a malformed response shape. A dropped in-scope value is logged
+    — the user said it, and silently discarding it should never be invisible.
+    """
     if not isinstance(stated, dict):
         stated = {}
     out = {}
@@ -89,9 +108,17 @@ def _clean_stated(stated: dict) -> dict:
         values = entry.get("values")
         if not isinstance(values, list):
             values = []
-        vocab = allowed_values.get(field)
+        vocab = _FIELD_VOCAB.get(field)
         if vocab is not None:
-            values = [v for v in values if v in vocab]
+            kept = [v for v in values if v in vocab]
+            dropped = [v for v in values if v not in vocab]
+            if dropped:
+                logger.warning(
+                    "classify: dropping out-of-vocabulary %s values: %r",
+                    field,
+                    dropped,
+                )
+            values = kept
         if not values:
             continue
         out[field] = {
