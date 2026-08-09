@@ -5,6 +5,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from lewis_api.agent import prefs_model, taxonomy
+from lewis_api.agent.matcher.score import UNKNOWN_SENTINELS
 from lewis_api.agent.sources.seed import SeedEntry
 from lewis_api.db.models import Company, Job
 
@@ -94,6 +95,26 @@ async def close_missing(
     return result.rowcount
 
 
+# The scalar (text-column) subset of score.UNKNOWN_SENTINELS: `[]` is only
+# meaningful for list facets like skill_tags, which never reach this query, so
+# it's dropped here rather than passed into a text-column IN(...).
+_SCALAR_UNKNOWN = [
+    v for v in UNKNOWN_SENTINELS if v is not None and not isinstance(v, list)
+]
+
+
+def _matches_or_unknown(column, values):
+    """Keep rows matching `values`, plus rows where the facet is unknown.
+
+    Mirrors matcher.score.passes_hard(): a hard SQL filter must only ever drop
+    a KNOWN mismatch. Rows where the posting didn't say (NULL or one of
+    score.UNKNOWN_SENTINELS) must survive, or SQL would silently exclude jobs
+    the Python layer — the single source of truth for this rule — would have
+    kept.
+    """
+    return column.in_(values) | column.is_(None) | column.in_(_SCALAR_UNKNOWN)
+
+
 _ROW_FIELDS = (
     "external_id",
     "url",
@@ -116,13 +137,23 @@ async def fetch_candidates(
     prefs: dict,
     *,
     exclude_urls: set[str],
-    limit: int = 500,
+    limit: int = 5000,
 ) -> list[dict]:
     """Open, tagged jobs narrowed by the cheap indexed hard filters.
 
     Only role_family and location_city are pushed into SQL. Everything else is
     enforced by matcher.score.passes_hard(), so the unknown-never-excludes rule
-    lives in exactly one place.
+    lives in exactly one place — `_matches_or_unknown` mirrors it rather than
+    reimplementing it, so a SQL hard filter never drops a job just because the
+    posting didn't say.
+
+    Ordered by `last_seen_at DESC, url` so that when `limit` does cut the
+    result set, the cut is deterministic (freshest postings first) and
+    reproducible run-to-run, rather than arbitrary heap-scan order. `url` is
+    UNIQUE, so it makes the ordering total. This is still a relevance-blind
+    cut: the highest-scoring job for a given user is not necessarily among the
+    freshest, so `limit` should stay comfortably above the tagged+open corpus
+    size rather than relied on as a relevance filter.
     """
     query = (
         select(Job, Company.name, Company.industry)
@@ -135,15 +166,16 @@ async def fetch_candidates(
 
     families, strength = prefs_model.get(prefs, "role_family")
     if families and strength == "hard":
-        query = query.where(Job.role_family.in_(families))
+        query = query.where(_matches_or_unknown(Job.role_family, families))
 
     cities, strength = prefs_model.get(prefs, "locations")
     if cities and strength == "hard":
-        query = query.where(Job.location_city.in_(cities))
+        query = query.where(_matches_or_unknown(Job.location_city, cities))
 
     if exclude_urls:
         query = query.where(Job.url.notin_(exclude_urls))
 
+    query = query.order_by(Job.last_seen_at.desc(), Job.url)
     rows = (await session.execute(query.limit(limit))).all()
     return [
         {

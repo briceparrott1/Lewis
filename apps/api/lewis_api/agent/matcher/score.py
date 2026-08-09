@@ -25,6 +25,12 @@ FACET_WEIGHTS = {
 EXPERIENCE_SKILL_WEIGHT = 1.5
 UNKNOWN_PENALTY = 0.5
 
+# A job facet counts as "the posting didn't say" — never a mismatch — when its
+# value is one of these. `repository.fetch_candidates` reuses this constant to
+# build its SQL prefilter, so the two layers can never drift on what "unknown"
+# means.
+UNKNOWN_SENTINELS = (None, "", "unknown", [])
+
 # Preference field -> the job key it is compared against. Every key here must
 # also be in prefs_model.PREF_FIELDS, or the classifier can never populate it.
 # The sparse `facets` jsonb (comp, years, visa) is stored but not yet matched —
@@ -44,7 +50,7 @@ def _job_value(job: dict, field: str):
 
 
 def _verdict(job_value, wanted: list) -> str:
-    if job_value in (None, "", "unknown", []):
+    if job_value in UNKNOWN_SENTINELS:
         return "unknown"
     if isinstance(job_value, list):
         # Raw set intersection, no lowercasing: safe only because both the
