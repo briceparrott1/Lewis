@@ -49,6 +49,30 @@ def test_ambiguous_strength_is_reported_when_nothing_is_missing():
     assert reason == "ambiguous_strength"
 
 
+def test_missing_gating_field_beats_ambiguous_strength():
+    # locations is missing (gating) while work_mode is soft — missing_field
+    # must win even though a soft-only field also exists.
+    prefs = {
+        "role_family": {"values": ["ml_engineering"], "strength": "hard"},
+        "work_mode": {"values": ["remote"], "strength": "soft"},
+    }
+    reason, detail = clarify_reason(prefs, proposals={}, thin_results_for=None)
+    assert reason == "missing_field"
+    assert "location or remote work" in detail
+
+
+def test_final_fallback_is_seniority_when_everything_else_is_settled():
+    # Both gating fields present and hard, no field anywhere is soft —
+    # nothing left to ask about except seniority.
+    prefs = {
+        "role_family": {"values": ["ml_engineering"], "strength": "hard"},
+        "locations": {"values": ["SF"], "strength": "hard"},
+    }
+    reason, detail = clarify_reason(prefs, proposals={}, thin_results_for=None)
+    assert reason == "missing_field"
+    assert detail == "seniority level"
+
+
 async def test_stream_passes_the_reason_into_the_prompt():
     llm = FakeLLM(["Which ", "cities?"])
     chunks = [

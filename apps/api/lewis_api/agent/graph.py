@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 
-from lewis_api.agent.clarify import CLARIFY_TEXT, stream_clarify_reply
+from lewis_api.agent.clarify import CLARIFY_TEXT, clarify_reason, stream_clarify_reply
 from lewis_api.agent.narrate import fallback_text, stream_narrative_results
 from lewis_api.agent.normalize import job_key
 from lewis_api.agent.prefilter import prefilter
@@ -46,13 +46,23 @@ def build_graph(llm, fetch_boards, seed, checkpointer):
     async def clarify(state: AgentState) -> dict:
         writer = get_stream_writer()
         full_text = ""
+        # TODO(Task 16): reason/detail are computed with no proposals or
+        # thin-results signal — this node doesn't have access to either yet.
+        # That's the honest equivalent of this node's old behavior; Task 16's
+        # graph rewrite wires in the real signals.
+        reason, detail = clarify_reason(
+            state["prefs"], proposals={}, thin_results_for=None
+        )
         try:
             async for chunk in stream_clarify_reply(
-                state["new_message"], state["prefs"], llm
+                state["new_message"], state["prefs"], reason, detail, llm
             ):
                 full_text += chunk
                 writer({"type": "clarify_delta", "text": chunk})
-        except Exception:  # noqa: BLE001
+        except Exception:
+            logger.exception(
+                "stream_clarify_reply failed; falling back to CLARIFY_TEXT"
+            )
             full_text = CLARIFY_TEXT
         if not full_text.strip():
             full_text = CLARIFY_TEXT
