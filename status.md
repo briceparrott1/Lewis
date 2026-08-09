@@ -1,13 +1,68 @@
 # Lewis — Project Status
 
-**As of 2026-08-09** | Repo: https://github.com/briceparrott1/Lewis | Branch: `main`
+**As of 2026-08-09** | Repo: https://github.com/briceparrott1/Lewis | Branch: `worktree-job-matching-redesign`
 
-## 🟢 Next Up — Job Matching Redesign (spec + plan approved, not started)
+## 🟡 IN PROGRESS — Job Matching Redesign (4 of 18 tasks done)
 
-The full redesign of how jobs are found and ranked. **Approved and committed; implementation has not begun.**
+**Resume point for a fresh session. Read this section first.**
 
 - **Spec:** `docs/superpowers/specs/2026-08-09-job-matching-redesign-design.md` (`c4f4857`)
 - **Plan:** `docs/superpowers/plans/2026-08-09-job-matching-redesign.md` (`af76d7c`) — 18 tasks, 4 phases
+- **Branch:** `worktree-job-matching-redesign`, working directly in the main
+  checkout (not a worktree) — the human partner directed this explicitly.
+- **Method:** `superpowers:subagent-driven-development`. Main thread is
+  orchestrator-only; sonnet subagents implement and review each task.
+
+### How to resume
+
+1. `git log --oneline main..worktree-job-matching-redesign` — the commits are
+   the ground truth for what is done.
+2. The SDD ledger is at
+   `.superpowers/sdd/2026-08-09-job-matching-redesign/progress.md`. **That
+   directory is gitignored** — if it still exists it has the full per-task
+   history, review findings, and orchestrator rulings. If it is gone,
+   this section plus `git log` is the recovery map.
+3. Continue at the first task below without a `complete` marker, using
+   `scripts/task-brief` from the subagent-driven-development skill.
+
+### Task status
+
+| # | Task | Status |
+|---|------|--------|
+| 1 | Taxonomy module | ✅ complete — `e119608`, review clean |
+| 2 | Schema: companies, jobs, profile/served columns | ✅ complete — `b618b3f`, migration `781953e7bc0d` |
+| 3 | Normalize + repository (upsert, sweep-close) | ✅ complete — `5238350`, 2 findings fixed |
+| 4 | LLM tagger | 🔁 `ec4caec` + fix round 2 in flight |
+| 5 | Ingestion pipeline | ⬜ not started |
+| 6 | Seed script + golden fixture corpus | ⬜ **spends real API budget** (~$2–3, `--boards 90`) |
+| 7–11 | Matching (prefs model, experience, scorer, query, `match()`) | ⬜ not started |
+| 12–17 | Graph (classify, routing, clarify, narrate, rebuild, wire) | ⬜ not started |
+| 18 | Live smoke test | ⬜ **spends real API budget** |
+
+Suite is at **109 passing** (baseline was 91), black + ruff clean at every commit.
+
+### Standing decisions made this session (do not re-litigate)
+
+1. **Task 4 `apply_tags` keys by `external_id` alone** — a cross-company /
+   cross-batch collision bug in the plan's own code. Human partner authorized
+   fixing it. Signature is now `apply_tags(session, jobs, tags)` (3-arg,
+   batch-scoped) — **Task 5's pipeline must call it that way**, not the
+   brief's 2-arg form.
+2. **Task 16's `relaxation` clarify trigger is unreachable as planned**
+   (`search` sets `pending_offer` → `respond` → END, and `route()` sends any
+   turn with `pending_offer` straight to `search`, so the offer is never
+   spoken). Human partner authorized wiring it up during Task 16.
+3. **Task 18** was to be a hand-off, then superseded: run it, then open a PR
+   and stop before merging to main.
+4. **Migration `781953e7bc0d`** adds `NOT NULL` jsonb columns using a
+   temporary `server_default='{}'::jsonb` that is dropped immediately after —
+   required because the dev DB had existing rows. Verified to leave no
+   lingering default on either an empty or a populated database.
+5. **`ix_jobs_skill_tags` (GIN) exists only in the migration**, not in the ORM
+   `__table_args__`. Any future `alembic revision --autogenerate` will propose
+   dropping it — edit that out.
+6. Ruff `UP017` rejects `timezone.utc`, which the plan's brief code uses
+   throughout. Write `datetime.UTC` (same object).
 
 **The core idea:** move the LLM from the middle of the pipeline to its edges. Three narrow, schema-constrained calls project job postings, the resume, and the conversation into **one shared taxonomy**; everything between those projections is plain Python and SQL. Jobs live in Postgres, tagged once at ingest, instead of being fetched live every turn. Matching becomes deterministic, explainable (every result carries a **match record** the narration must work from), and testable via golden-file tests. The graph gains a closed intent enum with a graceful out-of-scope path, so it behaves like a recruiter without becoming unbounded.
 
