@@ -1,12 +1,32 @@
 # Lewis — Project Status
 
-**As of 2026-08-08** | Repo: https://github.com/briceparrott1/Lewis | Branch: `main`
+**As of 2026-08-09** | Repo: https://github.com/briceparrott1/Lewis | Branch: `main`
 
-## 🔵 Open PR — Needs Your Merge Decision
+## 🟢 Next Up — Job Matching Redesign (spec + plan approved, not started)
 
-**Job quality: ranking fixes + seed-list scaling**, branch `worktree-job-quality-ranking`, worktree at `.claude/worktrees/job-quality-ranking`.
+The full redesign of how jobs are found and ranked. **Approved and committed; implementation has not begun.**
 
-Built via brainstorm (paused pending the UI/UX overhaul merge, then resumed with full autonomy per your instruction) → spec (`docs/superpowers/specs/2026-08-07-job-quality-wants-to-see-design.md`) → plan (`docs/superpowers/plans/2026-08-08-job-quality-ranking.md`, 5 tasks) → subagent-driven implementation → per-task reviews → final whole-branch review (opus) → one fix wave → clean:
+- **Spec:** `docs/superpowers/specs/2026-08-09-job-matching-redesign-design.md` (`c4f4857`)
+- **Plan:** `docs/superpowers/plans/2026-08-09-job-matching-redesign.md` (`af76d7c`) — 18 tasks, 4 phases
+
+**The core idea:** move the LLM from the middle of the pipeline to its edges. Three narrow, schema-constrained calls project job postings, the resume, and the conversation into **one shared taxonomy**; everything between those projections is plain Python and SQL. Jobs live in Postgres, tagged once at ingest, instead of being fetched live every turn. Matching becomes deterministic, explainable (every result carries a **match record** the narration must work from), and testable via golden-file tests. The graph gains a closed intent enum with a graceful out-of-scope path, so it behaves like a recruiter without becoming unbounded.
+
+**Start a fresh session for implementation** — read the plan, not this session's history. Five things to watch, all encoded in the plan's task ordering:
+1. The taxonomy module is a shared dependency of all three extractors — Task 1, before anything else, never parallelized.
+2. All schema changes are Task 2 alone; parallel Alembic revisions produce conflicting chains.
+3. Fixtures come from the **real** tagger (Task 6), before the matcher — hand-authored tags drift from what the tagger emits.
+4. Every task brief must say "mock the LLM." Only Task 6 (seed) and Task 18 (smoke) may spend budget.
+5. `## Task N:` headings are numbered globally 1–18 — required by `task-brief`.
+
+**One known deviation from the spec**, flagged in the plan's self-review: the tagger uses the ordinary Messages API rather than the Batch API. Batching happens per call, which captures most of the saving; moving to `messages.batches` is a change inside `tagger.py` with no caller impact. If budget is tight when Task 6 runs, do that migration first.
+
+**Budget note:** the initial seed is deliberately scoped to ~80–100 boards (~$2–3) rather than all 252, to leave room in the remaining ~$18.
+
+---
+
+## ✅ Job Quality: Ranking Fixes + Seed-List Scaling (PR #3 — merged, `90fba54`)
+
+Built via brainstorm → spec (`docs/superpowers/specs/2026-08-07-job-quality-wants-to-see-design.md`) → plan (`docs/superpowers/plans/2026-08-08-job-quality-ranking.md`, 5 tasks) → subagent-driven implementation → per-task reviews → final whole-branch review (opus) → one fix wave → clean:
 
 1. **Fetch throughput** — `boards.py` concurrency raised 15→40; rate-limited (429) boards now log distinctly instead of looking identical to "0 matching jobs."
 2. **Ranking bug fix** — `rank_jobs` used to silently default any candidate the LLM omitted from its response into results with `score=0, reason=""`; those could reach a user's final batch with an empty reason if the eligible pool was thin. Now dropped at the source.
@@ -23,6 +43,8 @@ Built via brainstorm (paused pending the UI/UX overhaul merge, then resumed with
 - Dedup resurfacing policy (does a shown-but-ignored job ever come back — currently: no, permanent exclusion via `served_keys`).
 
 **A handful of Minor findings were deliberately deferred** (see `.superpowers/sdd/2026-08-08-job-quality-ranking/progress.md` in that worktree for the full ledger before it's deleted): a dead defensive None-check in `boards.py`, missing branch-coverage for two logging paths, a naming-collision note between two same-named-but-different `_normalize()` helpers, YAML quoting-style drift on apostrophe company names, and two defensible-but-arguable industry tags. None block merge.
+
+> **Most of the deferrals above are superseded by the matching redesign** — don't chase them separately. The preference field taxonomy, the hard/soft ambiguity confirmation, and the dedup resurfacing policy are all designed in the 2026-08-09 spec (as the shared taxonomy, the `clarify` strength trigger, and fingerprint-scoped exclusion). The prefilter tie-break/backfill item disappears entirely: `prefilter.py` is deleted in Task 17.
 
 ---
 
@@ -77,8 +99,8 @@ Optional retrospective tracing for agent chat sessions. True no-op when unconfig
 ### In a Fresh Context
 1. Read this file
 2. Check memory files in `/Users/briceparrott/.claude/projects/-Users-briceparrott-coding-projects-Lewis/memory/`
-3. This PR (job-quality-ranking) is open and ready for your review/merge decision
-4. Once merged, natural next work is either the deployment blockers, or the deferred prefilter tie-break/backfill follow-up
+3. Read `docs/superpowers/plans/2026-08-09-job-matching-redesign.md` — this is the active work, and the plan is self-contained. Read the spec only if a task's rationale is unclear.
+4. Start a worktree (`superpowers:using-git-worktrees`), then run `superpowers:subagent-driven-development` from Task 1. The main thread stays orchestrator-only per `CLAUDE.md`: review each diff, dispatch the next task, keep this file current.
 
 ### If You Hit Issues
 - **Tests fail?** — Run `cd apps/api && uv run pytest -q` (auto-creates test DB).
@@ -93,9 +115,9 @@ Optional retrospective tracing for agent chat sessions. True no-op when unconfig
 |--------|-------|
 | **Backend tests** | 91/91 passing, ruff/black clean |
 | **Seed companies** | 252 (live-validated, industry-tagged), up from 106 |
-| **Fetch concurrency** | 40 (was 15) |
-| **API budget remaining** | ~$18-19 / $20 (rough) |
-| **This PR** | 5/5 plan tasks + final review fix wave complete, ready for merge |
+| **Fetch concurrency** | 40 (was 15) — removed from the request path by the redesign |
+| **API budget remaining** | ~$18-19 / $20 (rough); redesign seed budgeted at ~$2-3 |
+| **Active work** | Matching redesign: spec + 18-task plan committed, 0/18 implemented |
 
 ---
 
@@ -108,5 +130,5 @@ Optional retrospective tracing for agent chat sessions. True no-op when unconfig
 
 ---
 
-**Last updated**: 2026-08-08 (this session)
-**Ready for**: Your review and merge decision on the job-quality-ranking PR.
+**Last updated**: 2026-08-09
+**Ready for**: Implementation of the matching redesign, starting at Task 1 in a fresh session.
