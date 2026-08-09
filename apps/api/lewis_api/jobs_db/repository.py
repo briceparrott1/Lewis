@@ -1,6 +1,7 @@
+import logging
 from datetime import UTC, datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -8,6 +9,8 @@ from lewis_api.agent import prefs_model, taxonomy
 from lewis_api.agent.matcher.score import UNKNOWN_SENTINELS
 from lewis_api.agent.sources.seed import SeedEntry
 from lewis_api.db.models import Company, Job
+
+logger = logging.getLogger(__name__)
 
 
 async def upsert_company(session: AsyncSession, entry: SeedEntry):
@@ -103,16 +106,38 @@ _SCALAR_UNKNOWN = [
 ]
 
 
-def _matches_or_unknown(column, values):
-    """Keep rows matching `values`, plus rows where the facet is unknown.
+def _fold(value):
+    """Case-fold a preference value for comparison. Non-strings pass through
+    unchanged — the classifier only emits strings today, but a stray non-string
+    value must not raise `.lower()`'s AttributeError."""
+    return value.lower() if isinstance(value, str) else value
 
-    Mirrors matcher.score.passes_hard(): a hard SQL filter must only ever drop
-    a KNOWN mismatch. Rows where the posting didn't say (NULL or one of
-    score.UNKNOWN_SENTINELS) must survive, or SQL would silently exclude jobs
-    the Python layer — the single source of truth for this rule — would have
-    kept.
+
+def _matches_or_unknown(column, values):
+    """Keep rows matching `values` case-insensitively, plus rows where the
+    facet is unknown.
+
+    Mirrors matcher.score._verdict exactly: that function lowercases both
+    sides before comparing (see its dedicated
+    test_locations_matches_free_text_city_case_insensitively), so this must
+    too, or SQL would again silently drop rows the Python layer keeps — this
+    time on casing rather than nullness. Folding is applied uniformly rather
+    than only to location_city: the closed-taxonomy facets (role_family) are
+    already lowercase, so folding them is a harmless no-op, and uniformity
+    means a future facet added here can't reintroduce the asymmetry.
+
+    Tradeoff: `func.lower(column)` cannot use ix_jobs_role_family or
+    ix_jobs_location_city, so both filters run as sequential scans. Harmless
+    at today's scale (2,560 open+tagged rows). A functional index isn't added
+    here — schema changes were scoped to Task 2, not this task — so whoever
+    profiles this later should know the index exists but isn't hit.
     """
-    return column.in_(values) | column.is_(None) | column.in_(_SCALAR_UNKNOWN)
+    folded = [_fold(v) for v in values]
+    return (
+        func.lower(column).in_(folded)
+        | column.is_(None)
+        | func.lower(column).in_(_SCALAR_UNKNOWN)
+    )
 
 
 _ROW_FIELDS = (
@@ -153,7 +178,14 @@ async def fetch_candidates(
     UNIQUE, so it makes the ordering total. This is still a relevance-blind
     cut: the highest-scoring job for a given user is not necessarily among the
     freshest, so `limit` should stay comfortably above the tagged+open corpus
-    size rather than relied on as a relevance filter.
+    size rather than relied on as a relevance filter. A warning is logged
+    when a query returns exactly `limit` rows, since that's the only signal
+    that the cut is starting to bind.
+
+    The hard-filter comparisons in `_matches_or_unknown` are case-insensitive
+    (`func.lower(...)`), which also means they can't use ix_jobs_role_family
+    or ix_jobs_location_city — see that function's docstring for why that
+    tradeoff is accepted rather than worked around with a new index.
     """
     query = (
         select(Job, Company.name, Company.industry)
@@ -177,6 +209,13 @@ async def fetch_candidates(
 
     query = query.order_by(Job.last_seen_at.desc(), Job.url)
     rows = (await session.execute(query.limit(limit))).all()
+    if len(rows) == limit:
+        logger.warning(
+            "fetch_candidates hit its limit (%d rows) — the tagged+open "
+            "corpus may have grown past what this query safely returns; "
+            "consider raising `limit`.",
+            limit,
+        )
     return [
         {
             **{f: getattr(job, f) for f in _ROW_FIELDS},

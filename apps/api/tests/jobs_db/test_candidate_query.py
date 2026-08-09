@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -154,6 +155,106 @@ async def test_limit_caps_results_in_last_seen_then_url_order(db_session):
     )
 
     assert [r["external_id"] for r in rows] == ["newest", "newer"]
+
+
+async def test_hard_locations_matches_case_insensitively(db_session):
+    company = Company(
+        name="Umbrella",
+        source="greenhouse",
+        board_token="umbrella",
+        industry="biotech",
+    )
+    db_session.add(company)
+    await db_session.flush()
+    now = datetime.now(UTC)
+    # (external_id, location_city as actually stored)
+    specs = [
+        ("mixed_case_stored", "San Francisco"),
+        ("lower_case_stored", "san francisco"),
+    ]
+    for ext, city in specs:
+        db_session.add(
+            Job(
+                company_id=company.id,
+                source="greenhouse",
+                external_id=ext,
+                url=f"https://x.com/d/{ext}",
+                title="Engineer",
+                role_family="ml_engineering",
+                seniority="senior",
+                work_mode="remote",
+                employment_type="full_time",
+                location_city=city,
+                skill_tags=["python"],
+                facets={},
+                taxonomy_version=1,
+                is_open=True,
+                first_seen_at=now,
+                last_seen_at=now,
+            )
+        )
+    await db_session.commit()
+
+    # Lowercase preference against a mixed-case stored value. Before the
+    # Finding-4 fix, column.in_(values) compared case-sensitively and this
+    # returned zero rows.
+    lower_prefs = {"locations": {"values": ["san francisco"], "strength": "hard"}}
+    rows = await repository.fetch_candidates(
+        db_session, lower_prefs, exclude_urls=set()
+    )
+    assert {r["external_id"] for r in rows} == {
+        "mixed_case_stored",
+        "lower_case_stored",
+    }
+
+    # Reverse direction: uppercase preference against a lowercase stored value.
+    upper_prefs = {"locations": {"values": ["SAN FRANCISCO"], "strength": "hard"}}
+    rows = await repository.fetch_candidates(
+        db_session, upper_prefs, exclude_urls=set()
+    )
+    assert {r["external_id"] for r in rows} == {
+        "mixed_case_stored",
+        "lower_case_stored",
+    }
+
+
+async def test_logs_a_warning_when_limit_is_hit(db_session, caplog):
+    company = Company(
+        name="Hooli", source="greenhouse", board_token="hooli", industry="tech"
+    )
+    db_session.add(company)
+    await db_session.flush()
+    now = datetime.now(UTC)
+    for i in range(3):
+        db_session.add(
+            Job(
+                company_id=company.id,
+                source="greenhouse",
+                external_id=str(i),
+                url=f"https://x.com/e/{i}",
+                title="Engineer",
+                role_family="ml_engineering",
+                seniority="senior",
+                work_mode="remote",
+                employment_type="full_time",
+                location_city="San Francisco",
+                skill_tags=["python"],
+                facets={},
+                taxonomy_version=1,
+                is_open=True,
+                first_seen_at=now,
+                last_seen_at=now,
+            )
+        )
+    await db_session.commit()
+
+    with caplog.at_level(logging.WARNING, logger="lewis_api.jobs_db.repository"):
+        rows = await repository.fetch_candidates(
+            db_session, {}, exclude_urls=set(), limit=2
+        )
+
+    assert len(rows) == 2
+    assert any("limit" in record.message.lower() for record in caplog.records)
 
 
 async def test_row_shape_matches_the_committed_fixture_exactly(db_session):
