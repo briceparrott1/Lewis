@@ -2,7 +2,7 @@
 
 **As of 2026-08-09** | Repo: https://github.com/briceparrott1/Lewis | Branch: `worktree-job-matching-redesign`
 
-## 🟡 IN PROGRESS — Job Matching Redesign (10 of 18 tasks done)
+## 🟡 IN PROGRESS — Job Matching Redesign (13 of 18 tasks done)
 
 **Resume point for a fresh session. Read this section first.**
 
@@ -39,11 +39,13 @@
 | 8 | Resume experience extractor | ✅ complete — `c504b61` |
 | 9 | Scorer + match records | ✅ complete — `6a3bb7f` |
 | 10 | Candidate query | ✅ complete — `9418cb7` (2 Critical-class bugs fixed) |
-| 11 | `match()` + golden tests | ⬜ not started |
-| 12–17 | Graph (classify, routing, clarify, narrate, rebuild, wire) | ⬜ not started |
+| 11 | `match()` + golden tests | ✅ complete — `06bae77` |
+| 12 | Classify call | ✅ complete — `ae243aa` |
+| 13 | Routing function | ✅ complete — `b0ce8c0` |
+| 14–17 | Clarify, narrate, graph rebuild, chat wiring | ⬜ not started |
 | 18 | Live smoke test | ⬜ **spends real API budget** |
 
-Suite is at **154 passing** (baseline was 91), black + ruff clean at every commit.
+Suite is at **189 passing** (baseline was 91), black + ruff clean at every commit.
 
 ### Standing decisions made this session (do not re-litigate)
 
