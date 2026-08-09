@@ -315,3 +315,76 @@ async def test_same_external_id_across_companies_is_split_across_batches(db_sess
     assert job_a.role_family == "backend_engineering"
     assert job_b.taxonomy_version == TAXONOMY_VERSION
     assert job_b.role_family == "backend_engineering"
+
+
+async def test_db_error_in_one_batch_does_not_drop_or_poison_the_next(db_session):
+    """A genuine Postgres error partway through a run (not just a bad LLM
+    payload) must not silently swallow a later, perfectly good batch, and
+    must not leave the session unusable afterwards — Task 5's pipeline keeps
+    querying this same session once tag_untagged returns.
+
+    Forces a real DB error inside the first batch's `apply_tags` commit by
+    having the LLM's first response also stage a `Job` insert that violates
+    the `url` UNIQUE constraint. (Staging it before `tag_untagged` starts
+    doesn't work: SQLAlchemy's autoflush would trigger the same error on
+    `tag_untagged`'s very first, unrelated query, before any batch — and
+    any try/except — is even reached. Injecting it via the first LLM call
+    lands it exactly where a real mid-run DB failure would: inside the
+    first batch's own commit.)
+    """
+    seeded = await _seed_jobs(db_session, 4)  # batch_size=2 below -> 2 batches
+
+    conflicting = Job(
+        company_id=seeded[0].company_id,
+        source="greenhouse",
+        external_id="conflict",
+        url=seeded[0].url,  # duplicates an existing unique url
+        title="Duplicate",
+        first_seen_at=datetime.now(UTC),
+        last_seen_at=datetime.now(UTC),
+    )
+
+    class ConflictInjectingLLM:
+        """Behaves like FakeLLM, but its first response also sneaks a
+        UNIQUE-violating insert into the session — simulating some
+        unrelated write landing in the same session right as the first
+        batch's commit happens."""
+
+        def __init__(self):
+            self.calls = 0
+
+        async def structured(self, system, user, tool_name, schema):
+            self.calls += 1
+            import json
+
+            if self.calls == 1:
+                db_session.add(conflicting)
+            ids = [j["external_id"] for j in json.loads(user.split("Jobs:\n", 1)[1])]
+            return {
+                "tags": [
+                    {
+                        "external_id": i,
+                        "role_family": "backend_engineering",
+                        "seniority": "senior",
+                        "work_mode": "remote",
+                        "employment_type": "full_time",
+                        "skill_tags": ["go"],
+                    }
+                    for i in ids
+                ]
+            }
+
+    llm = ConflictInjectingLLM()
+    tagged = await tagger.tag_untagged(db_session, llm, batch_size=2)
+
+    assert llm.calls == 2  # both batches were sent to the LLM regardless
+    assert tagged == 2  # only the batch whose commit didn't collide
+
+    # The session must still be usable for a query after tag_untagged
+    # returns, and exactly one batch's worth of jobs actually got tagged.
+    jobs = (
+        await db_session.scalars(select(Job).where(Job.external_id != "conflict"))
+    ).all()
+    assert len(jobs) == 4
+    tagged_jobs = [j for j in jobs if j.taxonomy_version == TAXONOMY_VERSION]
+    assert len(tagged_jobs) == 2

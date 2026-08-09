@@ -7,6 +7,7 @@ taxonomy is the contract, and this is where it's enforced.
 
 import json
 import logging
+import uuid
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -113,9 +114,12 @@ async def apply_tags(session: AsyncSession, jobs: list[Job], tags: list[dict]) -
     return len(matched)
 
 
-def _batch_pending(pending: list[Job], batch_size: int) -> list[list[Job]]:
-    """Split `pending` into batches of at most `batch_size`, never putting two
-    jobs with the same external_id in the same batch.
+def _batch_pending_ids(
+    pending: list[tuple[uuid.UUID, str]], batch_size: int
+) -> list[list[uuid.UUID]]:
+    """Split `pending` (job id, external_id) pairs into batches of at most
+    `batch_size` ids, never putting two ids with the same external_id in the
+    same batch.
 
     external_id is only unique per board, so two companies' postings can
     share one. If such a pair landed in the same LLM call, `apply_tags`
@@ -124,16 +128,17 @@ def _batch_pending(pending: list[Job], batch_size: int) -> list[list[Job]]:
     way on every future run. Guaranteeing uniqueness per batch here means
     every job tags correctly on its first run instead.
     """
-    batches: list[list[Job]] = []
-    for job in pending:
+    batches: list[list[tuple[uuid.UUID, str]]] = []
+    for item in pending:
+        _, external_id = item
         last = batches[-1] if batches else None
         if last is not None and len(last) < batch_size:
-            ids_in_batch = {j.external_id for j in last}
-            if job.external_id not in ids_in_batch:
-                last.append(job)
+            ids_in_batch = {eid for _, eid in last}
+            if external_id not in ids_in_batch:
+                last.append(item)
                 continue
-        batches.append([job])
-    return batches
+        batches.append([item])
+    return [[job_id for job_id, _ in batch] for batch in batches]
 
 
 async def tag_untagged(
@@ -143,14 +148,21 @@ async def tag_untagged(
     batch_size: int = 20,
     limit: int | None = None,
 ) -> int:
-    """Tag every job whose taxonomy_version is stale. Fail-open per batch."""
-    query = select(Job).where(
+    """Tag every job whose taxonomy_version is stale. Fail-open per batch.
+
+    Only (id, external_id) pairs are loaded up front — enough to batch
+    without collisions — and each batch's `Job` rows are loaded fresh right
+    before use. That keeps a failed batch's rollback (see below) from
+    reaching rows that belong to a batch still to come, since those rows
+    haven't been loaded into the session yet.
+    """
+    id_query = select(Job.id, Job.external_id).where(
         (Job.taxonomy_version.is_(None))
         | (Job.taxonomy_version < taxonomy.TAXONOMY_VERSION)
     )
     if limit is not None:
-        query = query.limit(limit)
-    pending = list(await session.scalars(query))
+        id_query = id_query.limit(limit)
+    pending = [(row.id, row.external_id) for row in await session.execute(id_query)]
 
     schema = {
         "type": "object",
@@ -159,19 +171,39 @@ async def tag_untagged(
     }
 
     tagged = 0
-    for batch in _batch_pending(pending, batch_size):
-        system, user = build_batch_prompt(batch)
+    for id_batch in _batch_pending_ids(pending, batch_size):
+        jobs = list(await session.scalars(select(Job).where(Job.id.in_(id_batch))))
+        system, user = build_batch_prompt(jobs)
         try:
             result = await llm.structured(
                 system=system, user=user, tool_name="tag_jobs", schema=schema
             )
-            tagged += await apply_tags(session, batch, result.get("tags", []))
         except Exception:
             # Fail open: these rows keep a stale version and retry next run.
-            # `apply_tags` never mutates a job until every tag in the batch
-            # has cleaned successfully, so there's nothing to roll back here
-            # — and rolling back would expire (and break sync attribute
-            # access to) jobs in batches still to come.
-            logger.warning("tagging batch failed (%d jobs)", len(batch), exc_info=True)
+            # The LLM call never touches the DB, so there's nothing to roll
+            # back.
+            logger.warning(
+                "tagging batch failed: LLM request error (%d jobs)",
+                len(jobs),
+                exc_info=True,
+            )
+            continue
+
+        try:
+            tagged += await apply_tags(session, jobs, result.get("tags", []))
+        except Exception:
+            # This stage does touch the DB — the commit itself can fail
+            # (e.g. a real Postgres error), which poisons the transaction
+            # for anything else run on this session. Roll back so the
+            # session comes out usable. Safe to do here: `jobs` was loaded
+            # fresh for this batch alone and is discarded on `continue`, so
+            # expiring it costs nothing, and the next batch loads its own
+            # rows against a clean transaction.
+            await session.rollback()
+            logger.warning(
+                "tagging batch failed: could not apply tags (%d jobs)",
+                len(jobs),
+                exc_info=True,
+            )
             continue
     return tagged
