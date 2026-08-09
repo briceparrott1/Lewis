@@ -103,13 +103,15 @@ def build_graph(llm, fetch_boards, seed, checkpointer):
             async for chunk in stream_narrative_results(
                 top,
                 state["prefs"],
-                state.get("resume_text", ""),
                 state.get("user_name"),
                 llm,
             ):
                 full_text += chunk
                 writer({"type": "narrative_delta", "text": chunk})
-        except Exception:  # noqa: BLE001
+        except Exception:
+            logger.exception(
+                "stream_narrative_results failed; falling back to fallback_text"
+            )
             full_text = fallback_text(len(top))
         if not full_text.strip():
             full_text = fallback_text(len(top))
