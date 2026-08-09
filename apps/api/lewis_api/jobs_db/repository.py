@@ -4,6 +4,7 @@ from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from lewis_api.agent import prefs_model, taxonomy
 from lewis_api.agent.sources.seed import SeedEntry
 from lewis_api.db.models import Company, Job
 
@@ -91,3 +92,64 @@ async def close_missing(
     )
     await session.commit()
     return result.rowcount
+
+
+_ROW_FIELDS = (
+    "external_id",
+    "url",
+    "title",
+    "role_family",
+    "seniority",
+    "work_mode",
+    "employment_type",
+    "location_city",
+    "location_region",
+    "location_country",
+    "skill_tags",
+    "facets",
+    "taxonomy_version",
+)
+
+
+async def fetch_candidates(
+    session: AsyncSession,
+    prefs: dict,
+    *,
+    exclude_urls: set[str],
+    limit: int = 500,
+) -> list[dict]:
+    """Open, tagged jobs narrowed by the cheap indexed hard filters.
+
+    Only role_family and location_city are pushed into SQL. Everything else is
+    enforced by matcher.score.passes_hard(), so the unknown-never-excludes rule
+    lives in exactly one place.
+    """
+    query = (
+        select(Job, Company.name, Company.industry)
+        .join(Company, Job.company_id == Company.id)
+        .where(
+            Job.is_open.is_(True),
+            Job.taxonomy_version == taxonomy.TAXONOMY_VERSION,
+        )
+    )
+
+    families, strength = prefs_model.get(prefs, "role_family")
+    if families and strength == "hard":
+        query = query.where(Job.role_family.in_(families))
+
+    cities, strength = prefs_model.get(prefs, "locations")
+    if cities and strength == "hard":
+        query = query.where(Job.location_city.in_(cities))
+
+    if exclude_urls:
+        query = query.where(Job.url.notin_(exclude_urls))
+
+    rows = (await session.execute(query.limit(limit))).all()
+    return [
+        {
+            **{f: getattr(job, f) for f in _ROW_FIELDS},
+            "company": name,
+            "industry": industry,
+        }
+        for job, name, industry in rows
+    ]
