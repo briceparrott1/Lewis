@@ -59,7 +59,10 @@ def _clean(tag: dict) -> dict:
     for field, allowed in _ENUM_FIELDS.items():
         value = tag.get(field)
         out[field] = value if value in allowed else "unknown"
-    out["skill_tags"] = [s for s in tag.get("skill_tags") or [] if s in taxonomy.SKILLS]
+    skill_tags = tag.get("skill_tags")
+    if not isinstance(skill_tags, list):
+        skill_tags = []
+    out["skill_tags"] = [s for s in skill_tags if s in taxonomy.SKILLS]
     for field in ("location_city", "location_region", "location_country"):
         out[field] = tag.get(field)
     out["facets"] = {f: tag[f] for f in _SPARSE_FIELDS if tag.get(f) is not None}
@@ -76,13 +79,19 @@ async def apply_tags(session: AsyncSession, jobs: list[Job], tags: list[dict]) -
     stale row outside the batch could be silently overwritten. When more than
     one job in the batch shares an external_id, the tag is ambiguous and is
     skipped rather than guessed.
+
+    Every tag is cleaned before any job is mutated, so a single malformed tag
+    (raising out of `_clean`) can't leave some jobs in this batch partially
+    written while aborting the rest — the caller's per-batch try/except can
+    treat the whole batch as not-yet-applied without needing a rollback that
+    would expire (and thus break sync attribute access to) jobs in batches
+    still to come.
     """
     by_external_id: dict[str, list[Job]] = {}
     for job in jobs:
         by_external_id.setdefault(job.external_id, []).append(job)
 
-    now = datetime.now(UTC)
-    count = 0
+    matched: list[tuple[Job, dict]] = []
     for tag in tags:
         matches = by_external_id.get(tag.get("external_id"), [])
         if len(matches) != 1:
@@ -92,15 +101,39 @@ async def apply_tags(session: AsyncSession, jobs: list[Job], tags: list[dict]) -
                     tag.get("external_id"),
                 )
             continue
-        job = matches[0]
-        cleaned = _clean(tag)
+        matched.append((matches[0], _clean(tag)))
+
+    now = datetime.now(UTC)
+    for job, cleaned in matched:
         for field, value in cleaned.items():
             setattr(job, field, value)
         job.taxonomy_version = taxonomy.TAXONOMY_VERSION
         job.tagged_at = now
-        count += 1
     await session.commit()
-    return count
+    return len(matched)
+
+
+def _batch_pending(pending: list[Job], batch_size: int) -> list[list[Job]]:
+    """Split `pending` into batches of at most `batch_size`, never putting two
+    jobs with the same external_id in the same batch.
+
+    external_id is only unique per board, so two companies' postings can
+    share one. If such a pair landed in the same LLM call, `apply_tags`
+    couldn't tell them apart and would have to drop the tag for both — and
+    since both would keep a stale taxonomy_version, they'd collide the same
+    way on every future run. Guaranteeing uniqueness per batch here means
+    every job tags correctly on its first run instead.
+    """
+    batches: list[list[Job]] = []
+    for job in pending:
+        last = batches[-1] if batches else None
+        if last is not None and len(last) < batch_size:
+            ids_in_batch = {j.external_id for j in last}
+            if job.external_id not in ids_in_batch:
+                last.append(job)
+                continue
+        batches.append([job])
+    return batches
 
 
 async def tag_untagged(
@@ -126,16 +159,19 @@ async def tag_untagged(
     }
 
     tagged = 0
-    for start in range(0, len(pending), batch_size):
-        batch = pending[start : start + batch_size]
+    for batch in _batch_pending(pending, batch_size):
         system, user = build_batch_prompt(batch)
         try:
             result = await llm.structured(
                 system=system, user=user, tool_name="tag_jobs", schema=schema
             )
+            tagged += await apply_tags(session, batch, result.get("tags", []))
         except Exception:
             # Fail open: these rows keep a stale version and retry next run.
+            # `apply_tags` never mutates a job until every tag in the batch
+            # has cleaned successfully, so there's nothing to roll back here
+            # — and rolling back would expire (and break sync attribute
+            # access to) jobs in batches still to come.
             logger.warning("tagging batch failed (%d jobs)", len(batch), exc_info=True)
             continue
-        tagged += await apply_tags(session, batch, result.get("tags", []))
     return tagged

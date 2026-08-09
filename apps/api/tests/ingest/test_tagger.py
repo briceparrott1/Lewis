@@ -168,3 +168,150 @@ async def test_apply_tags_scoped_to_batch_ignores_cross_company_external_id_clas
     assert job_a.taxonomy_version == TAXONOMY_VERSION
     assert job_b.role_family is None
     assert job_b.taxonomy_version is None
+
+
+async def test_malformed_skill_tags_shape_does_not_abort_later_batches(db_session):
+    """Regression for an empirically observed bug: a non-list `skill_tags`
+    (e.g. an int) made `_clean` raise TypeError, which propagated out of the
+    unguarded `apply_tags` call and aborted every batch after it — 4 jobs
+    across 2 batches of 2, first batch malformed, left all 4 untagged and
+    only 1 LLM call made. `skill_tags` must degrade to [] instead, and even
+    a batch that does raise must not stop the ones after it."""
+    await _seed_jobs(db_session, 4)
+
+    class PartiallyMalformedLLM:
+        def __init__(self):
+            self.calls = 0
+
+        async def structured(self, system, user, tool_name, schema):
+            self.calls += 1
+            import json
+
+            ids = [j["external_id"] for j in json.loads(user.split("Jobs:\n", 1)[1])]
+            bad_shape = self.calls == 1  # first batch only
+            return {
+                "tags": [
+                    {
+                        "external_id": i,
+                        "role_family": "backend_engineering",
+                        "seniority": "senior",
+                        "work_mode": "remote",
+                        "employment_type": "full_time",
+                        "skill_tags": 999 if bad_shape else ["go"],
+                    }
+                    for i in ids
+                ]
+            }
+
+    llm = PartiallyMalformedLLM()
+    tagged = await tagger.tag_untagged(db_session, llm, batch_size=2)
+
+    assert llm.calls == 2
+    assert tagged == 4
+
+    jobs = (await db_session.scalars(select(Job).order_by(Job.external_id))).all()
+    assert [j.taxonomy_version for j in jobs] == [TAXONOMY_VERSION] * 4
+    # The malformed batch's jobs (external_id "0", "1") degrade to no skills
+    # rather than crash; the well-formed batch's jobs get their real skills.
+    assert jobs[0].skill_tags == []
+    assert jobs[1].skill_tags == []
+    assert jobs[2].skill_tags == ["go"]
+    assert jobs[3].skill_tags == ["go"]
+
+
+async def test_apply_tags_exception_does_not_abort_later_batches(db_session):
+    """Even a batch whose tag data raises for a reason `_clean` doesn't
+    specifically guard against (here: an unhashable `role_family`) must not
+    prevent later batches from being tagged, and must not leave partial,
+    uncommitted mutations to leak into the next batch's commit."""
+    await _seed_jobs(db_session, 4)
+
+    class FirstBatchRaisesLLM:
+        def __init__(self):
+            self.calls = 0
+
+        async def structured(self, system, user, tool_name, schema):
+            self.calls += 1
+            import json
+
+            ids = [j["external_id"] for j in json.loads(user.split("Jobs:\n", 1)[1])]
+            if self.calls == 1:
+                role_family = ["not", "hashable"]  # crashes `value in allowed`
+            else:
+                role_family = "backend_engineering"
+            return {
+                "tags": [
+                    {
+                        "external_id": i,
+                        "role_family": role_family,
+                        "seniority": "senior",
+                        "work_mode": "remote",
+                        "employment_type": "full_time",
+                        "skill_tags": ["go"],
+                    }
+                    for i in ids
+                ]
+            }
+
+    llm = FirstBatchRaisesLLM()
+    tagged = await tagger.tag_untagged(db_session, llm, batch_size=2)
+
+    assert llm.calls == 2
+    assert tagged == 2  # only the second batch's 2 jobs
+
+    jobs = (await db_session.scalars(select(Job).order_by(Job.external_id))).all()
+    assert jobs[0].taxonomy_version is None
+    assert jobs[1].taxonomy_version is None
+    assert jobs[2].taxonomy_version == TAXONOMY_VERSION
+    assert jobs[3].taxonomy_version == TAXONOMY_VERSION
+
+
+async def test_same_external_id_across_companies_is_split_across_batches(db_session):
+    """Two companies each posting under external_id "1" must not collide
+    within a single LLM call — `tag_untagged` must partition them into
+    separate batches so both get tagged correctly on the same run, rather
+    than being dropped as ambiguous and retried (and re-billed) forever."""
+    now = datetime.now(UTC)
+    company_a = Company(
+        name="Acme", source="greenhouse", board_token="acme", industry="devtools"
+    )
+    company_b = Company(
+        name="Globex", source="greenhouse", board_token="globex", industry="devtools"
+    )
+    db_session.add_all([company_a, company_b])
+    await db_session.flush()
+    job_a = Job(
+        company_id=company_a.id,
+        source="greenhouse",
+        external_id="1",
+        url="https://x.com/acme/1",
+        title="Backend Engineer",
+        description="Go.",
+        first_seen_at=now,
+        last_seen_at=now,
+    )
+    job_b = Job(
+        company_id=company_b.id,
+        source="greenhouse",
+        external_id="1",
+        url="https://x.com/globex/1",
+        title="Backend Engineer",
+        description="Go.",
+        first_seen_at=now,
+        last_seen_at=now,
+    )
+    db_session.add_all([job_a, job_b])
+    await db_session.commit()
+
+    llm = FakeLLM()
+    tagged = await tagger.tag_untagged(db_session, llm, batch_size=20)
+
+    assert llm.calls == 2  # partitioned, not sent together
+    assert tagged == 2
+
+    await db_session.refresh(job_a)
+    await db_session.refresh(job_b)
+    assert job_a.taxonomy_version == TAXONOMY_VERSION
+    assert job_a.role_family == "backend_engineering"
+    assert job_b.taxonomy_version == TAXONOMY_VERSION
+    assert job_b.role_family == "backend_engineering"
