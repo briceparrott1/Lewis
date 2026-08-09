@@ -57,3 +57,53 @@ async def test_all_intents_are_representable():
     for intent in INTENTS:
         out = await classify("x", {}, FakeLLM({"intent": intent}))
         assert out["intent"] == intent
+
+
+async def test_non_dict_prefs_stated_does_not_crash():
+    llm = FakeLLM({"intent": "state_preferences", "prefs_stated": "not a dict"})
+    out = await classify("x", {}, llm)
+    assert out["prefs_stated"] == {}
+
+
+async def test_non_list_values_on_enum_backed_field_does_not_crash():
+    llm = FakeLLM(
+        {
+            "intent": "state_preferences",
+            "prefs_stated": {
+                "role_family": {"values": 42, "strength": "hard"},
+            },
+        }
+    )
+    out = await classify("x", {}, llm)
+    assert "role_family" not in out["prefs_stated"]
+
+
+async def test_non_list_values_on_locations_does_not_crash():
+    llm = FakeLLM(
+        {
+            "intent": "state_preferences",
+            "prefs_stated": {
+                "locations": {"values": "New York", "strength": "soft"},
+            },
+        }
+    )
+    out = await classify("x", {}, llm)
+    assert "locations" not in out["prefs_stated"]
+
+
+async def test_partial_values_keeps_valid_and_drops_field_if_none_survive():
+    llm = FakeLLM(
+        {
+            "intent": "state_preferences",
+            "prefs_stated": {
+                "role_family": {
+                    "values": ["ml_engineering", "astrology"],
+                    "strength": "hard",
+                },
+                "industry": {"values": ["not_a_real_industry"], "strength": "soft"},
+            },
+        }
+    )
+    out = await classify("x", {}, llm)
+    assert out["prefs_stated"]["role_family"]["values"] == ["ml_engineering"]
+    assert "industry" not in out["prefs_stated"]

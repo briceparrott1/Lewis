@@ -80,11 +80,15 @@ def _clean_stated(stated: dict) -> dict:
         "skill_tags": taxonomy.SKILLS,
         "industry": taxonomy.INDUSTRIES,
     }
+    if not isinstance(stated, dict):
+        stated = {}
     out = {}
-    for field, entry in (stated or {}).items():
+    for field, entry in stated.items():
         if field not in prefs_model.PREF_FIELDS or not isinstance(entry, dict):
             continue
-        values = entry.get("values") or []
+        values = entry.get("values")
+        if not isinstance(values, list):
+            values = []
         vocab = allowed_values.get(field)
         if vocab is not None:
             values = [v for v in values if v in vocab]
@@ -98,6 +102,13 @@ def _clean_stated(stated: dict) -> dict:
 
 
 async def classify(message: str, prefs: dict, llm) -> dict:
+    """Report this turn's intent and stated/retracted preferences.
+
+    `job_ref` is passed through verbatim from the model, unvalidated — it is
+    not guaranteed to be an `int | None` matching an actually-shown job.
+    Bounds-checking it against what was shown is routing's job (Task 13/16),
+    not this function's.
+    """
     raw = await llm.structured(
         system=_SYSTEM,
         user=f"Preferences so far: {json.dumps(prefs)}\n\nUser said: {message!r}",
