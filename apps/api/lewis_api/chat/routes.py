@@ -30,6 +30,7 @@ async def chat(
 ) -> StreamingResponse:
     profile = await session.get(UserProfile, user.id)
     resume_text = (profile.resume_text if profile else "") or ""
+    experience = (profile.experience if profile else {}) or {}
     prior_prefs = (profile.structured_prefs if profile else {}) or {}
     user_name = (profile.name if profile else None) or None
     served_rows = await session.scalars(
@@ -47,6 +48,7 @@ async def chat(
             graph,
             user_id=str(user_id),
             resume_text=resume_text,
+            experience=experience,
             prior_prefs=prior_prefs,
             served_keys=served_keys,
             message=body.message,

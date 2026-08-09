@@ -42,6 +42,14 @@ class AgentState(TypedDict, total=False):
     pending_offer: str | None
     clarify_count: int
 
+    # Hard-preference fields already offered for relaxation, plus the
+    # fingerprint of the hard prefs they were offered under. Prevents
+    # re-arming `pending_offer` for a field the user already declined —
+    # see graph.py's search_node. Reset (implicitly, via the fingerprint
+    # mismatch) whenever the hard preferences actually change.
+    offered_relaxations: list[str]
+    offered_relaxations_for: str | None
+
     results: list[RankedJob]
     shown: list[RankedJob]
     clarify_question: str | None

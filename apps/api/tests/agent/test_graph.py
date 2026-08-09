@@ -149,9 +149,23 @@ async def test_classify_failure_falls_back_without_erroring(graph):
 # `result` events, in one turn.
 
 
+class ReasonEchoLLM(ScriptedLLM):
+    """Like ScriptedLLM, but stream() echoes its `user` prompt back verbatim.
+
+    `clarify.stream_clarify_reply` embeds `reason: {reason}` and
+    `detail: {detail}` in that prompt, so echoing it lets a test observe
+    which reason/detail `clarify_reason()` actually resolved to — not just
+    that *some* clarify event fired, which would also pass if the offer
+    silently degraded into a generic missing_field question.
+    """
+
+    async def stream(self, system, user):
+        yield user
+
+
 async def test_thin_hard_filtered_results_speak_a_relaxation_offer(graph):
     graph_module, maker = graph
-    llm = ScriptedLLM(
+    llm = ReasonEchoLLM(
         [
             {
                 "intent": "request_jobs",
@@ -175,7 +189,11 @@ async def test_thin_hard_filtered_results_speak_a_relaxation_offer(graph):
     # The offer is spoken after the results it's about, in the same turn.
     assert types.index("result") < types.index("clarify")
     clarify_event = next(e for e in events if e["type"] == "clarify")
-    assert clarify_event["question"]
+    # The echoed prompt proves clarify_reason() resolved to "relaxation" on
+    # the hard field, not some other reason that happens to also emit a
+    # clarify event.
+    assert "reason: relaxation" in clarify_event["question"]
+    assert "detail: role_family" in clarify_event["question"]
 
 
 # --- Deviation 2: resume/job-derived proposals never merge without user
@@ -216,3 +234,225 @@ async def test_refine_reads_job_facets_but_never_merges_them_into_prefs(graph):
     # question — were never written into prefs without the user confirming.
     assert "industry" not in done_2["prefs"]
     assert "skill_tags" not in done_2["prefs"]
+
+
+# --- Fix round 1, C1: the relaxation offer must fire at most once per hard
+# field ----------------------------------------------------------------------
+#
+# `clarify_node` re-arms `pending_offer` whenever `reason == "relaxation"`,
+# and `route()` sends any turn with a `pending_offer` set straight to
+# `search` *before* the `clarify_count` cap is even consulted. Combined with
+# `search_node` unconditionally recomputing `pending_offer` from `hard_fields
+# if thin`, a user who never actually loosens the constraint got the same
+# offer forever, with zero results once the one matching job was excluded as
+# already-served. This test runs several such "declining" turns — the user
+# restates the same hard preference every time — and pins that the offer is
+# spoken exactly once.
+
+
+async def test_relaxation_offer_is_not_repeated_after_being_declined(
+    monkeypatch, graph
+):
+    graph_module, maker = graph
+
+    # Mirrors the real corpus: once a job has been served, fetch_candidates
+    # (scoped by `exclude_urls`) won't return it again — unlike the shared
+    # `graph` fixture's fetch, which always returns the one job regardless.
+    async def fake_fetch_candidates(session, prefs, *, exclude_urls, limit=500):
+        return [] if JOB["url"] in exclude_urls else [JOB]
+
+    monkeypatch.setattr(graph_module, "fetch_candidates", fake_fetch_candidates)
+
+    payload = {
+        "intent": "request_jobs",
+        "prefs_stated": {
+            "role_family": {"values": ["ml_engineering"], "strength": "hard"},
+            "locations": {"values": ["San Francisco"], "strength": "soft"},
+            "work_mode": {"values": ["remote"], "strength": "soft"},
+        },
+    }
+    llm = ScriptedLLM([payload] * 8)
+    g = graph_module.build_graph(llm, maker, MemorySaver())
+
+    prefs: dict = {}
+    served_keys: list[str] = []
+    transcript = []
+    for _ in range(8):
+        events = [
+            e
+            async for e in run_agent(
+                g,
+                user_id="u1",
+                resume_text="",
+                experience={},
+                prior_prefs=prefs,
+                served_keys=served_keys,
+                message="show me ML roles in SF, must be ml engineering",
+                thread_id="u1:c1",
+                user_name="Brice",
+            )
+        ]
+        done = next(e for e in events if e["type"] == "done")
+        prefs = done["prefs"]
+        served_keys = list(dict.fromkeys(served_keys + done["served_keys"]))
+        transcript.append([e["type"] for e in events])
+
+    turns_with_offer = [t for t in transcript if "clarify" in t]
+    assert len(turns_with_offer) == 1, transcript
+
+
+# --- Fix round 1, C2: refine_node must not crash on an untagged job --------
+#
+# `role_family` (and the other facet columns) are nullable by design: the
+# matcher's unknown-never-excludes rule means a job with role_family=None
+# legitimately reaches `shown` even under a hard role_family preference. The
+# original `refine_node` built `proposals["role_family"]["values"] = [None]`
+# unconditionally and then `", ".join(...)`-ed over it, raising `TypeError`
+# mid-stream, after results had already been sent to the user.
+
+UNTAGGED_JOB = {
+    "external_id": "2",
+    "url": "https://x.com/a/2",
+    "title": "Mystery Role",
+    "company": "Acme",
+    "role_family": None,
+    "seniority": "senior",
+    "work_mode": "remote",
+    "location_city": "San Francisco",
+    "employment_type": "full_time",
+    "skill_tags": ["python"],
+    "industry": "ai_ml",
+    "facets": {},
+}
+
+FULLY_UNTAGGED_JOB = {
+    **UNTAGGED_JOB,
+    "external_id": "3",
+    "url": "https://x.com/a/3",
+    "industry": "unknown",
+    "skill_tags": [],
+}
+
+
+async def test_refine_on_a_job_with_no_role_family_does_not_crash(monkeypatch, graph):
+    graph_module, maker = graph
+
+    async def fake_fetch_candidates(session, prefs, *, exclude_urls, limit=500):
+        return [UNTAGGED_JOB]
+
+    monkeypatch.setattr(graph_module, "fetch_candidates", fake_fetch_candidates)
+
+    llm = ScriptedLLM(
+        [
+            {
+                "intent": "request_jobs",
+                "prefs_stated": {
+                    "role_family": {"values": ["ml_engineering"], "strength": "hard"},
+                    "locations": {"values": ["San Francisco"], "strength": "soft"},
+                    "work_mode": {"values": ["remote"], "strength": "soft"},
+                },
+            },
+            {"intent": "refine_from_example", "job_ref": 1, "prefs_stated": {}},
+        ]
+    )
+    g = graph_module.build_graph(llm, maker, MemorySaver())
+
+    first = await _events(g, "show me ML roles in SF")
+    assert any(e["type"] == "result" for e in first)  # unknown never excludes
+
+    # Would previously raise TypeError: sequence item 0: expected str
+    # instance, NoneType found.
+    second = await _events(
+        g,
+        "more like that one",
+        prefs=next(e for e in first if e["type"] == "done")["prefs"],
+    )
+    assert second[-1]["type"] == "done"
+    types = [e["type"] for e in second]
+    # industry/skill_tags are still usable, so a (narrower) proposal is
+    # still offered — role_family is just silently dropped, not crashed on.
+    assert "clarify" in types
+
+
+async def test_refine_on_a_fully_untagged_job_falls_back_without_crashing(
+    monkeypatch, graph
+):
+    graph_module, maker = graph
+
+    async def fake_fetch_candidates(session, prefs, *, exclude_urls, limit=500):
+        return [FULLY_UNTAGGED_JOB]
+
+    monkeypatch.setattr(graph_module, "fetch_candidates", fake_fetch_candidates)
+
+    llm = ScriptedLLM(
+        [
+            {
+                "intent": "request_jobs",
+                "prefs_stated": {
+                    "role_family": {"values": ["ml_engineering"], "strength": "hard"},
+                    "locations": {"values": ["San Francisco"], "strength": "soft"},
+                    "work_mode": {"values": ["remote"], "strength": "soft"},
+                },
+            },
+            {"intent": "refine_from_example", "job_ref": 1, "prefs_stated": {}},
+        ]
+    )
+    g = graph_module.build_graph(llm, maker, MemorySaver())
+
+    first = await _events(g, "show me ML roles in SF")
+    second = await _events(
+        g,
+        "more like that one",
+        prefs=next(e for e in first if e["type"] == "done")["prefs"],
+    )
+    assert second[-1]["type"] == "done"
+    # Nothing usable on the job at all: falls back to a narrative prompt
+    # instead of a (nonsensical, empty) clarify question.
+    types = [e["type"] for e in second]
+    assert "narrative" in types
+    assert "clarify" not in types
+
+
+# --- Fix round 1, I1: resume-derived proposals (not just job-derived ones)
+# must never merge into prefs without confirmation ---------------------------
+#
+# Every other graph test hardcodes `experience={}`, so `suggest_prefs()`
+# always returns `{}` and the resume-proposal path — the career-changer case
+# Deviation 2 exists for — never actually executes at graph level. This test
+# supplies non-empty `experience` directly via `run_agent` (bypassing the
+# `_events` helper, which hardcodes `experience={}`) so `_proposals()` is
+# non-empty and `clarify_node` takes the `resume_proposal` branch.
+
+
+async def test_resume_derived_proposals_never_merge_into_prefs(graph):
+    graph_module, maker = graph
+    llm = ScriptedLLM([{"intent": "state_preferences", "prefs_stated": {}}])
+    g = graph_module.build_graph(llm, maker, MemorySaver())
+
+    events = [
+        e
+        async for e in run_agent(
+            g,
+            user_id="u1",
+            resume_text="",
+            experience={
+                "role_families": ["design"],
+                "skills": ["figma"],
+                "seniority": "senior",
+            },
+            prior_prefs={},
+            served_keys=[],
+            message="hi",
+            thread_id="u1:c1",
+            user_name="Brice",
+        )
+    ]
+
+    types = [e["type"] for e in events]
+    assert "clarify" in types  # the resume proposal was asked about...
+
+    done = next(e for e in events if e["type"] == "done")
+    # ...but never merged into prefs without the user confirming it.
+    assert "role_family" not in done["prefs"]
+    assert "skill_tags" not in done["prefs"]
+    assert "seniority" not in done["prefs"]

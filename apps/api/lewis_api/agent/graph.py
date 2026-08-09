@@ -9,6 +9,7 @@ from lewis_api.agent.clarify import CLARIFY_TEXT, clarify_reason, stream_clarify
 from lewis_api.agent.classify import classify
 from lewis_api.agent.experience import suggest_prefs
 from lewis_api.agent.matcher.run import match
+from lewis_api.agent.matcher.score import UNKNOWN_SENTINELS
 from lewis_api.agent.narrate import (
     fallback_text,
     stream_job_explanation,
@@ -55,6 +56,20 @@ def _resolve_shown_index(job_ref, shown: list) -> int | None:
     if not shown or not 0 <= index < len(shown):
         return None
     return index
+
+
+def _known_values(value) -> list:
+    """Drop unknown/empty facet values before proposing them.
+
+    Facet columns like `role_family` are nullable by design — the matcher's
+    unknown-never-excludes rule (`matcher.score.passes_hard`) means an
+    untagged job can legitimately reach `shown`, so a job pulled from the DB
+    is not LLM-shaped but is still not guaranteed-present the way a value the
+    matcher itself computed would be.
+    """
+    if isinstance(value, list):
+        return [v for v in value if v and v not in UNKNOWN_SENTINELS]
+    return [value] if value and value not in UNKNOWN_SENTINELS else []
 
 
 def build_graph(llm, session_maker, checkpointer):
@@ -150,10 +165,32 @@ def build_graph(llm, session_maker, checkpointer):
         hard_fields = [
             f for f in prefs_model.PREF_FIELDS if prefs_model.get(prefs, f)[1] == "hard"
         ]
+
+        # Offer to relax a given hard field at most once. Without this, a
+        # user who never actually loosens the constraint gets asked the same
+        # question forever: `clarify_node` re-arms `pending_offer` whenever
+        # the reason is "relaxation", and `route()` sends any turn with a
+        # `pending_offer` straight back to `search` — a fixpoint if this node
+        # always re-offers the same field. `prefs_model.fingerprint` hashes
+        # hard prefs only, so a mismatch here means a hard preference
+        # actually changed since the last offer, which clears the slate.
+        fingerprint = prefs_model.fingerprint(prefs)
+        already_offered = (
+            state.get("offered_relaxations", [])
+            if state.get("offered_relaxations_for") == fingerprint
+            else []
+        )
+        candidate = next((f for f in hard_fields if f not in already_offered), None)
+        pending_offer = candidate if thin else None
+
         return {
             "results": results,
             "clarify_count": 0,
-            "pending_offer": hard_fields[0] if thin and hard_fields else None,
+            "pending_offer": pending_offer,
+            "offered_relaxations": (
+                already_offered + [pending_offer] if pending_offer else already_offered
+            ),
+            "offered_relaxations_for": fingerprint,
         }
 
     async def respond_node(state: AgentState) -> dict:
@@ -191,7 +228,7 @@ def build_graph(llm, session_maker, checkpointer):
                     "text": "I'm not sure which role you mean — which one?",
                 }
             )
-            return {}
+            return {"pending_offer": None}
         text = await _stream_text(
             writer,
             "narrative",
@@ -199,7 +236,7 @@ def build_graph(llm, session_maker, checkpointer):
             "That one matched the criteria you gave me.",
         )
         writer({"type": "narrative", "text": text})
-        return {}
+        return {"pending_offer": None}
 
     async def refine_node(state: AgentState) -> dict:
         """Derive preference proposals from a job the user pointed at.
@@ -219,16 +256,28 @@ def build_graph(llm, session_maker, checkpointer):
                     "text": "Which of those should I use as the example?",
                 }
             )
-            return {}
+            return {"pending_offer": None}
         job = shown[index]
         proposals = {
-            "role_family": {"values": [job["role_family"]], "strength": "soft"},
-            "industry": {
-                "values": [job.get("industry", "unknown")],
-                "strength": "soft",
-            },
-            "skill_tags": {"values": job.get("skill_tags", [])[:4], "strength": "soft"},
+            field: {"values": values, "strength": "soft"}
+            for field, values in (
+                ("role_family", _known_values(job.get("role_family"))),
+                ("industry", _known_values(job.get("industry"))),
+                ("skill_tags", _known_values(job.get("skill_tags"))[:4]),
+            )
+            if values
         }
+        if not proposals:
+            writer(
+                {
+                    "type": "narrative",
+                    "text": (
+                        "That posting doesn't have enough detail to build a "
+                        "proposal from — want to point me at a different one?"
+                    ),
+                }
+            )
+            return {"pending_offer": None}
         detail = ", ".join(v for entry in proposals.values() for v in entry["values"])
         text = await _stream_text(
             writer,
@@ -243,7 +292,7 @@ def build_graph(llm, session_maker, checkpointer):
             f"Want me to weight toward {detail}?",
         )
         writer({"type": "clarify", "question": text})
-        return {"clarify_question": text}
+        return {"clarify_question": text, "pending_offer": None}
 
     async def converse_node(state: AgentState) -> dict:
         writer = get_stream_writer()
@@ -263,7 +312,7 @@ def build_graph(llm, session_maker, checkpointer):
             fallback,
         )
         writer({"type": "narrative", "text": text})
-        return {}
+        return {"pending_offer": None}
 
     builder = StateGraph(AgentState)
     builder.add_node("ingest", ingest)

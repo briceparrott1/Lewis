@@ -49,6 +49,40 @@ async def test_chat_streams_events_and_requires_auth(client, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_chat_calls_run_agent_with_its_real_keyword_arguments(
+    client, monkeypatch
+):
+    """Regression guard: the other fakes in this file take `**kwargs` and so
+    can't catch a call site missing (or misnaming) a required keyword-only
+    argument of `run_agent` — which is exactly how `routes.py` shipped
+    without `experience=` at one point, undetected by this suite. This fake
+    mirrors `run_agent`'s real signature with no catch-all, so a mismatched
+    call site raises `TypeError` here too."""
+    await _signup(client, "kwargs@e.com")
+
+    async def fake_run_agent(
+        graph,
+        *,
+        user_id,
+        resume_text,
+        experience,
+        prior_prefs,
+        served_keys,
+        message,
+        thread_id,
+        user_name=None,
+    ):
+        yield {"type": "done", "count": 0, "served_keys": []}
+
+    monkeypatch.setattr(chat_routes, "run_agent", fake_run_agent)
+    app.state.agent_graph = object()
+
+    r = await client.post("/api/chat", json={"message": "hi", "conversation_id": "c1"})
+    assert r.status_code == 200
+    assert "event: done" in r.text
+
+
+@pytest.mark.asyncio
 async def test_chat_passes_user_name_to_agent(client, monkeypatch):
     await _signup(client, "named@e.com")
     await client.put("/api/profile/name", json={"name": "Brice"})
