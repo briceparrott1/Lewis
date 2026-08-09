@@ -42,12 +42,16 @@ async def extract_experience(resume_text: str, llm) -> dict:
         schema=_schema(),
     )
     seniority = raw.get("seniority")
+    skills = raw.get("skills")
+    if not isinstance(skills, list):
+        skills = []
+    role_families = raw.get("role_families")
+    if not isinstance(role_families, list):
+        role_families = []
     return {
         "years_total": raw.get("years_total"),
-        "skills": [s for s in raw.get("skills") or [] if s in taxonomy.SKILLS],
-        "role_families": [
-            r for r in raw.get("role_families") or [] if r in taxonomy.ROLE_FAMILIES
-        ],
+        "skills": [s for s in skills if s in taxonomy.SKILLS],
+        "role_families": [r for r in role_families if r in taxonomy.ROLE_FAMILIES],
         "seniority": seniority if seniority in taxonomy.SENIORITY else "unknown",
     }
 
