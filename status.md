@@ -2,7 +2,7 @@
 
 **As of 2026-08-09** | Repo: https://github.com/briceparrott1/Lewis | Branch: `worktree-job-matching-redesign`
 
-## 🟡 IN PROGRESS — Job Matching Redesign (17 of 18 tasks done)
+## 🟢 COMPLETE (pending final review + PR) — Job Matching Redesign (18 of 18 tasks)
 
 **Resume point for a fresh session. Read this section first.**
 
@@ -46,9 +46,9 @@
 | 15 | Narrate match records | ✅ complete — `73e0e14` |
 | 16 | Rebuild the graph | ✅ complete — `ced702e` (2 Critical fixed) |
 | 17 | Wire chat route, delete old pipeline | ✅ complete — `13b82f2` (1 Critical fixed) |
-| 18 | Live smoke test | ⬜ **spends real API budget** |
+| 18 | Live smoke test | ✅ complete — all 7 steps passed live; found + fixed a Critical in `classify` (`e279582`) |
 
-Suite is at **194 passing** (baseline was 91), black + ruff clean at every commit.
+Suite is at **196 passing** (baseline was 91), black + ruff clean at every commit.
 
 ### Standing decisions made this session (do not re-litigate)
 
