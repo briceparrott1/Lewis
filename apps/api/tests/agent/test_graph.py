@@ -1,398 +1,218 @@
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
 
-from lewis_api.agent.clarify import CLARIFY_TEXT
-from lewis_api.agent.graph import build_graph, run_agent
-from lewis_api.agent.narrate import fallback_text
-from lewis_api.agent.sources.seed import SeedEntry
+from lewis_api.agent.graph import run_agent
 
 
-class FakeLLM:
-    def __init__(
-        self,
-        prefs_payload,
-        rank_payload,
-        narrative_text="Here's what I found.",
-        empty_stream=False,
-    ):
-        self.prefs_payload = prefs_payload
-        self.rank_payload = rank_payload
-        self.narrative_text = narrative_text
-        self.empty_stream = empty_stream
-        self.stream_calls = []
+class ScriptedLLM:
+    """Returns a queued payload per structured() call; fixed text for stream()."""
+
+    def __init__(self, structured_payloads, text="Here you go."):
+        self.payloads = list(structured_payloads)
+        self.text = text
 
     async def structured(self, system, user, tool_name, schema):
-        if tool_name == "record_preferences":
-            return self.prefs_payload
-        return self.rank_payload
+        return self.payloads.pop(0)
 
     async def stream(self, system, user):
-        self.stream_calls.append(user)
-        if self.empty_stream:
-            return
-        for chunk in self.narrative_text.split(" "):
-            yield chunk + " "
+        yield self.text
 
 
-async def _fake_fetch(entries, client):
+JOB = {
+    "external_id": "1",
+    "url": "https://x.com/a/1",
+    "title": "ML Engineer",
+    "company": "Acme",
+    "role_family": "ml_engineering",
+    "seniority": "senior",
+    "work_mode": "remote",
+    "location_city": "San Francisco",
+    "employment_type": "full_time",
+    "skill_tags": ["python"],
+    "industry": "ai_ml",
+    "facets": {},
+}
+
+
+def _fake_session_maker(candidates):
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    def maker():
+        return _Session()
+
+    return maker, candidates
+
+
+async def _events(graph, message, **kw):
     return [
-        {
-            "source": "ashby",
-            "company": "Ramp",
-            "board_token": "ramp",
-            "external_id": "1",
-            "title": "Forward Deployed Engineer",
-            "location": "SF",
-            "url": "https://jobs.ashbyhq.com/ramp/1",
-            "description": "d",
-        },
-        {
-            "source": "greenhouse",
-            "company": "GitLab",
-            "board_token": "gitlab",
-            "external_id": "2",
-            "title": "Barista",
-            "location": "SF",
-            "url": "https://boards.greenhouse.io/gitlab/2",
-            "description": "d",
-        },
-    ]
-
-
-def _graph(prefs_payload, rank_payload):
-    llm = FakeLLM(prefs_payload, rank_payload)
-    seed = [SeedEntry("Ramp", "ashby", "ramp")]
-    return build_graph(llm, _fake_fetch, seed, MemorySaver()), llm
-
-
-@pytest.mark.asyncio
-async def test_clear_query_streams_results_and_reports_served():
-    graph, llm = _graph(
-        {
-            "role_keywords": ["forward deployed"],
-            "locations": ["SF"],
-            "required": ["role"],
-        },
-        {"rankings": [{"external_id": "1", "score": 90, "reason": "great FDE"}]},
-    )
-    events = [
         e
         async for e in run_agent(
             graph,
             user_id="u1",
-            resume_text="r",
-            prior_prefs={},
+            resume_text="",
+            experience={},
+            prior_prefs=kw.pop("prefs", {}),
             served_keys=[],
-            message="FDE in SF",
+            message=message,
             thread_id="u1:c1",
             user_name="Brice",
+            **kw,
         )
     ]
+
+
+@pytest.fixture
+def graph(monkeypatch):
+    maker, _ = _fake_session_maker([JOB])
+
+    async def fake_fetch_candidates(session, prefs, *, exclude_urls, limit=500):
+        return [JOB]
+
+    import lewis_api.agent.graph as graph_module
+
+    monkeypatch.setattr(graph_module, "fetch_candidates", fake_fetch_candidates)
+    return graph_module, maker
+
+
+async def test_complete_prefs_search_and_emit_results(graph):
+    graph_module, maker = graph
+    llm = ScriptedLLM(
+        [
+            {
+                "intent": "request_jobs",
+                "prefs_stated": {
+                    "role_family": {"values": ["ml_engineering"], "strength": "hard"},
+                    "locations": {"values": ["San Francisco"], "strength": "soft"},
+                    "work_mode": {"values": ["remote"], "strength": "soft"},
+                },
+            }
+        ]
+    )
+    g = graph_module.build_graph(llm, maker, MemorySaver())
+    events = await _events(g, "show me ML roles in SF, remote ok")
+
     types = [e["type"] for e in events]
-    # parse + scan + filter + rank + writing-up = 5 real status phases
-    assert types.count("status") == 5
-    assert "narrative" in types and "result" in types and types[-1] == "done"
-    assert types.index("narrative") < types.index("result")
-    results = [e for e in events if e["type"] == "result"]
-    assert results[0]["job"]["title"] == "Forward Deployed Engineer"  # barista filtered
-    assert events[-1]["served_keys"] == ["https://jobs.ashbyhq.com/ramp/1"]
-    # Proves the run_agent -> AgentState -> respond -> stream_narrative_results
-    # hop actually threads user_name through, not just the two endpoints.
-    assert any("Brice" in call for call in llm.stream_calls)
-    assert "narrative_delta" in types
-    assert types.index("narrative_delta") < types.index("narrative")
+    assert "result" in types
+    assert types[-1] == "done"
+    result = next(e for e in events if e["type"] == "result")
+    assert result["job"]["match_record"]["role_family"]["verdict"] == "matched"
+    assert events[-1]["prefs_fingerprint"]
 
 
-@pytest.mark.asyncio
-async def test_vague_query_asks_one_clarify_then_searches():
-    graph, _llm = _graph(
-        {"role_keywords": ["engineer"]},  # no location/remote → insufficient
-        {"rankings": [{"external_id": "1", "score": 80, "reason": "ok"}]},
-    )
-    first = [
-        e
-        async for e in run_agent(
-            graph,
-            user_id="u1",
-            resume_text="r",
-            prior_prefs={},
-            served_keys=[],
-            message="I want a tech job",
-            thread_id="u1:c2",
-        )
-    ]
-    types_first = [e["type"] for e in first]
-    assert first[0]["type"] == "status"  # "Reading your resume..." comes first now
-    assert "clarify_delta" in types_first
-    assert types_first.index("clarify_delta") < types_first.index("clarify")
-    assert "clarify" in types_first and types_first[-1] == "done"
+async def test_thin_preferences_clarify_instead_of_searching(graph):
+    graph_module, maker = graph
+    llm = ScriptedLLM([{"intent": "state_preferences", "prefs_stated": {}}])
+    g = graph_module.build_graph(llm, maker, MemorySaver())
+    events = await _events(g, "hi")
 
-    # second turn, same thread — now proceeds (clarified_once persists)
-    first_prefs = first[-1]["prefs"]
-    second = [
-        e
-        async for e in run_agent(
-            graph,
-            user_id="u1",
-            resume_text="r",
-            prior_prefs=first_prefs,
-            served_keys=[],
-            message="in SF",
-            thread_id="u1:c2",
-        )
-    ]
-    assert any(e["type"] == "result" for e in second)
-    assert any(e["type"] == "narrative" for e in second)
+    types = [e["type"] for e in events]
+    assert "clarify" in types
+    assert "result" not in types
 
 
-@pytest.mark.asyncio
-async def test_served_jobs_excluded():
-    graph, _llm = _graph(
-        {
-            "role_keywords": ["forward deployed"],
-            "locations": ["SF"],
-            "required": ["role"],
-        },
-        {"rankings": [{"external_id": "1", "score": 90, "reason": "x"}]},
-    )
-    events = [
-        e
-        async for e in run_agent(
-            graph,
-            user_id="u1",
-            resume_text="r",
-            prior_prefs={},
-            served_keys=["https://jobs.ashbyhq.com/ramp/1"],  # already served
-            message="FDE in SF",
-            thread_id="u1:c3",
-        )
-    ]
-    assert not any(e["type"] == "result" for e in events)  # only match excluded
-    narrative_events = [e for e in events if e["type"] == "narrative"]
-    assert len(narrative_events) == 1
-    assert "didn't find any roles" in narrative_events[0]["text"]
+async def test_out_of_scope_converses_without_searching(graph):
+    graph_module, maker = graph
+    llm = ScriptedLLM([{"intent": "out_of_scope"}], text="I can't apply for you.")
+    g = graph_module.build_graph(llm, maker, MemorySaver())
+    events = await _events(g, "apply to these for me")
+
+    types = [e["type"] for e in events]
+    assert "narrative" in types
+    assert "result" not in types
 
 
-@pytest.mark.asyncio
-async def test_respond_applies_company_diversity_cap():
-    async def fetch_many(entries, client):
-        jobs = [
+async def test_classify_failure_falls_back_without_erroring(graph):
+    graph_module, maker = graph
+
+    class BrokenClassify(ScriptedLLM):
+        async def structured(self, system, user, tool_name, schema):
+            raise RuntimeError("api down")
+
+    g = graph_module.build_graph(BrokenClassify([]), maker, MemorySaver())
+    events = await _events(g, "anything")
+    assert events[-1]["type"] == "done"
+
+
+# --- Deviation 1: the relaxation offer must actually be spoken -------------
+#
+# Task 14 wired `clarify_reason()` to return a "relaxation" reason when
+# `thin_results_for` is set, but nothing in the original graph shape ever
+# reached `clarify_node` with `pending_offer` set in the *same* turn results
+# were shown: `search -> respond -> END` meant the offer only affected the
+# *next* turn's routing, never actual chat output. This test pins that a thin,
+# hard-filtered result set produces a spoken `clarify` event alongside the
+# `result` events, in one turn.
+
+
+async def test_thin_hard_filtered_results_speak_a_relaxation_offer(graph):
+    graph_module, maker = graph
+    llm = ScriptedLLM(
+        [
             {
-                "source": "greenhouse",
-                "company": "Acme",
-                "board_token": "acme",
-                "external_id": f"acme-{i}",
-                "title": "Software Engineer",
-                "location": "SF",
-                "url": f"https://boards.greenhouse.io/acme/{i}",
-                "description": "d",
-            }
-            for i in range(4)
-        ]
-        jobs.append(
-            {
-                "source": "ashby",
-                "company": "Beta",
-                "board_token": "beta",
-                "external_id": "beta-1",
-                "title": "Software Engineer",
-                "location": "SF",
-                "url": "https://jobs.ashbyhq.com/beta/1",
-                "description": "d",
-            }
-        )
-        return jobs
-
-    rank_payload = {
-        "rankings": [
-            {
-                "external_id": f"acme-{i}",
-                "score": 90 - i,
-                "reason": "x",
-                "seniority": "unknown",
-            }
-            for i in range(4)
-        ]
-        + [
-            {
-                "external_id": "beta-1",
-                "score": 50,
-                "reason": "x",
-                "seniority": "unknown",
+                "intent": "request_jobs",
+                "prefs_stated": {
+                    "role_family": {"values": ["ml_engineering"], "strength": "hard"},
+                    "locations": {"values": ["San Francisco"], "strength": "soft"},
+                    "work_mode": {"values": ["remote"], "strength": "soft"},
+                },
             }
         ]
-    }
-    llm = FakeLLM(
-        {"role_keywords": ["engineer"], "locations": ["SF"], "required": ["role"]},
-        rank_payload,
     )
-    seed = [SeedEntry("Acme", "greenhouse", "acme")]
-    graph = build_graph(llm, fetch_many, seed, MemorySaver())
-    events = [
-        e
-        async for e in run_agent(
-            graph,
-            user_id="u1",
-            resume_text="r",
-            prior_prefs={},
-            served_keys=[],
-            message="SWE in SF",
-            thread_id="u1:c4",
-        )
-    ]
-    results = [e["job"] for e in events if e["type"] == "result"]
-    companies = [j["company"] for j in results]
-    assert companies.count("Acme") <= 2
-    assert "Beta" in companies
+    g = graph_module.build_graph(llm, maker, MemorySaver())
+    # Prefs are complete enough to search directly (no clarify-first detour);
+    # the fixture's fetch_candidates returns a single job, which is below the
+    # thin-results threshold on its own.
+    events = await _events(g, "show me ML roles in SF, must be ml engineering")
+
+    types = [e["type"] for e in events]
+    assert "result" in types
+    assert "clarify" in types
+    # The offer is spoken after the results it's about, in the same turn.
+    assert types.index("result") < types.index("clarify")
+    clarify_event = next(e for e in events if e["type"] == "clarify")
+    assert clarify_event["question"]
 
 
-@pytest.mark.asyncio
-async def test_respond_excludes_seniority_mismatch():
-    async def fetch_two(entries, client):
-        return [
+# --- Deviation 2: resume/job-derived proposals never merge without user
+# confirmation --------------------------------------------------------------
+#
+# `refine_node` reads the pointed-at job's facets to build a proposal it asks
+# the user about, but must never write them into `state["prefs"]` itself —
+# only the user's own next message (via classify_node's merge) may do that.
+
+
+async def test_refine_reads_job_facets_but_never_merges_them_into_prefs(graph):
+    graph_module, maker = graph
+    llm = ScriptedLLM(
+        [
             {
-                "source": "greenhouse",
-                "company": "Acme",
-                "board_token": "acme",
-                "external_id": "senior-role",
-                "title": "Senior Software Engineer",
-                "location": "SF",
-                "url": "https://boards.greenhouse.io/acme/1",
-                "description": "d",
+                "intent": "request_jobs",
+                "prefs_stated": {
+                    "role_family": {"values": ["ml_engineering"], "strength": "hard"},
+                    "locations": {"values": ["San Francisco"], "strength": "soft"},
+                    "work_mode": {"values": ["remote"], "strength": "soft"},
+                },
             },
-            {
-                "source": "greenhouse",
-                "company": "Acme",
-                "board_token": "acme",
-                "external_id": "mid-role",
-                "title": "Mid-level Software Engineer",
-                "location": "SF",
-                "url": "https://boards.greenhouse.io/acme/2",
-                "description": "d",
-            },
+            {"intent": "refine_from_example", "job_ref": 1, "prefs_stated": {}},
         ]
-
-    rank_payload = {
-        "rankings": [
-            {
-                "external_id": "senior-role",
-                "score": 90,
-                "reason": "x",
-                "seniority": "senior",
-            },
-            {
-                "external_id": "mid-role",
-                "score": 80,
-                "reason": "x",
-                "seniority": "mid",  # one tier below "senior" -> excluded
-            },
-        ]
-    }
-    llm = FakeLLM(
-        {
-            "role_keywords": ["engineer"],
-            "locations": ["SF"],
-            "required": ["role"],
-            "seniority": "senior",
-        },
-        rank_payload,
     )
-    seed = [SeedEntry("Acme", "greenhouse", "acme")]
-    graph = build_graph(llm, fetch_two, seed, MemorySaver())
-    events = [
-        e
-        async for e in run_agent(
-            graph,
-            user_id="u1",
-            resume_text="r",
-            prior_prefs={},
-            served_keys=[],
-            message="senior SWE in SF",
-            thread_id="u1:c5",
-        )
-    ]
-    results = [e["job"] for e in events if e["type"] == "result"]
-    assert [j["external_id"] for j in results] == ["senior-role"]
+    g = graph_module.build_graph(llm, maker, MemorySaver())
 
+    first = await _events(g, "show me ML roles in SF")
+    done_1 = next(e for e in first if e["type"] == "done")
+    assert "industry" not in done_1["prefs"]
 
-@pytest.mark.asyncio
-async def test_done_event_reports_final_merged_prefs():
-    graph, _llm = _graph(
-        {"role_keywords": ["fde"], "locations": ["SF"], "required": ["role"]},
-        {"rankings": []},
-    )
-    events = [
-        e
-        async for e in run_agent(
-            graph,
-            user_id="u1",
-            resume_text="r",
-            prior_prefs={"remote_ok": True},
-            served_keys=[],
-            message="FDE in SF",
-            thread_id="u1:c6",
-        )
-    ]
-    done = events[-1]
-    assert done["type"] == "done"
-    assert done["prefs"]["role_keywords"] == ["fde"]
-    assert done["prefs"]["remote_ok"] is True  # prior preserved
+    second = await _events(g, "more like that one", prefs=done_1["prefs"])
+    types = [e["type"] for e in second]
+    assert "clarify" in types  # the proposal was asked about...
 
-
-@pytest.mark.asyncio
-async def test_clarify_falls_back_when_stream_yields_nothing():
-    llm = FakeLLM(
-        {"role_keywords": ["engineer"]},  # no location/remote → insufficient
-        {"rankings": []},
-        empty_stream=True,
-    )
-    seed = [SeedEntry("Ramp", "ashby", "ramp")]
-    graph = build_graph(llm, _fake_fetch, seed, MemorySaver())
-    events = [
-        e
-        async for e in run_agent(
-            graph,
-            user_id="u1",
-            resume_text="r",
-            prior_prefs={},
-            served_keys=[],
-            message="I want a tech job",
-            thread_id="u1:c7",
-        )
-    ]
-    clarify_events = [e for e in events if e["type"] == "clarify"]
-    assert len(clarify_events) == 1
-    assert clarify_events[0]["question"] == CLARIFY_TEXT
-    assert clarify_events[0]["question"].strip() != ""
-
-
-@pytest.mark.asyncio
-async def test_respond_falls_back_when_stream_yields_nothing():
-    llm = FakeLLM(
-        {
-            "role_keywords": ["forward deployed"],
-            "locations": ["SF"],
-            "required": ["role"],
-        },
-        {"rankings": [{"external_id": "1", "score": 90, "reason": "great FDE"}]},
-        empty_stream=True,
-    )
-    seed = [SeedEntry("Ramp", "ashby", "ramp")]
-    graph = build_graph(llm, _fake_fetch, seed, MemorySaver())
-    events = [
-        e
-        async for e in run_agent(
-            graph,
-            user_id="u1",
-            resume_text="r",
-            prior_prefs={},
-            served_keys=[],
-            message="FDE in SF",
-            thread_id="u1:c8",
-        )
-    ]
-    narrative_events = [e for e in events if e["type"] == "narrative"]
-    results = [e for e in events if e["type"] == "result"]
-    assert len(narrative_events) == 1
-    assert narrative_events[0]["text"] == fallback_text(len(results))
-    assert narrative_events[0]["text"].strip() != ""
+    done_2 = next(e for e in second if e["type"] == "done")
+    # ...but the job's industry and skills — read from `shown[0]` to build the
+    # question — were never written into prefs without the user confirming.
+    assert "industry" not in done_2["prefs"]
+    assert "skill_tags" not in done_2["prefs"]

@@ -1,45 +1,47 @@
 from typing import Literal, TypedDict
 
-
-class StructuredPrefs(TypedDict, total=False):
-    role_keywords: list[str]
-    locations: list[str]
-    remote_ok: bool | None
-    seniority: Literal["intern", "new_grad", "mid", "senior", "staff"] | None
-    extra: str
-    required: list[str]
-    priorities: list[str]
+# Preferences are now the strength-carrying shape from agent.prefs_model:
+#   {"role_family": {"values": ["ml_engineering"], "strength": "hard"}}
+StructuredPrefs = dict
 
 
 class Job(TypedDict, total=False):
     source: Literal["greenhouse", "ashby"]
     company: str
-    board_token: str
     external_id: str
     title: str
-    location: str
-    department: str | None
+    location_city: str | None
     url: str
-    posted_at: str | None
-    compensation: str | None
     description: str
+    role_family: str
+    seniority: str
+    work_mode: str
+    employment_type: str
+    skill_tags: list[str]
     industry: str
+    facets: dict
 
 
 class RankedJob(Job, total=False):
-    score: int
-    reason: str
-    seniority: Literal["intern", "new_grad", "mid", "senior", "staff", "unknown"]
+    score: float
+    match_record: dict
+    reason_facets: list[str]
 
 
 class AgentState(TypedDict, total=False):
     user_id: str
     user_name: str | None
     resume_text: str
+    experience: dict
     prefs: StructuredPrefs
-    clarified_once: bool
     served_keys: list[str]
     new_message: str
-    candidates: list[Job]
-    ranked: list[RankedJob]
+
+    intent: str
+    job_ref: int | None
+    pending_offer: str | None
+    clarify_count: int
+
+    results: list[RankedJob]
+    shown: list[RankedJob]
     clarify_question: str | None
