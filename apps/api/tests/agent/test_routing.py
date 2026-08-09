@@ -54,6 +54,38 @@ def test_clarify_gives_up_after_the_cap_and_searches_anyway():
     )
 
 
+def test_a_pending_offer_answer_beats_a_stale_proposal_flag():
+    assert (
+        _route(
+            "state_preferences",
+            prefs={},
+            pending_offer="locations",
+            has_proposals=True,
+        )
+        == "search"
+    )
+
+
+def test_clarify_cap_beats_has_proposals_or_clarify_would_never_stop():
+    """Nothing clears has_proposals, so if it outranked the cap, a session
+    with proposals pending would never reach the cap check: clarify_count
+    would climb forever while the branch that reads it stayed unreachable.
+    The cap has to win here or it caps nothing."""
+    assert (
+        _route(
+            "state_preferences",
+            prefs={},
+            clarify_count=MAX_CONSECUTIVE_CLARIFIES,
+            has_proposals=True,
+        )
+        == "search"
+    )
+
+
+def test_ask_about_job_wins_over_a_pending_offer():
+    assert _route("ask_about_job", pending_offer="locations") == "explain"
+
+
 @pytest.mark.parametrize("intent", INTENTS)
 def test_every_intent_produces_a_valid_branch(intent):
     assert _route(intent) in {"clarify", "refine", "search", "explain", "converse"}
