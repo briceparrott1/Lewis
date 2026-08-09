@@ -1,6 +1,8 @@
 import pytest
+from sqlalchemy import select
 
 import lewis_api.chat.routes as chat_routes
+from lewis_api.db.models import ServedJob
 from lewis_api.main import app
 
 
@@ -108,13 +110,15 @@ async def test_chat_seeds_prior_prefs_from_profile_and_persists_final_prefs(
     await _signup(client, "prefs@e.com")
     captured = []
 
+    new_prefs = {"role_family": {"values": ["fde"], "strength": "soft"}}
+
     async def fake_run_agent(*args, **kwargs):
         captured.append(kwargs["prior_prefs"])
         yield {
             "type": "done",
             "count": 0,
             "served_keys": [],
-            "prefs": {"role_keywords": ["fde"]},
+            "prefs": new_prefs,
         }
 
     monkeypatch.setattr(chat_routes, "run_agent", fake_run_agent)
@@ -127,11 +131,50 @@ async def test_chat_seeds_prior_prefs_from_profile_and_persists_final_prefs(
     assert captured[0] == {}  # nothing stored yet
 
     prof = await client.get("/api/profile")
-    assert prof.json()["structured_prefs"] == {"role_keywords": ["fde"]}
+    assert prof.json()["structured_prefs"] == new_prefs
 
     # New conversation_id (simulates "New chat") — prefs must still carry over
     r2 = await client.post(
         "/api/chat", json={"message": "anything else", "conversation_id": "c2"}
     )
     assert r2.status_code == 200
-    assert captured[1] == {"role_keywords": ["fde"]}
+    assert captured[1] == new_prefs
+
+
+@pytest.mark.asyncio
+async def test_served_jobs_persist_fingerprint_and_match_record(
+    client, db_session, monkeypatch
+):
+    async def fake_run_agent(graph, **kwargs):
+        yield {
+            "type": "result",
+            "job": {"url": "https://x.com/a/1", "title": "ML Engineer"},
+        }
+        yield {
+            "type": "done",
+            "count": 1,
+            "served_keys": ["https://x.com/a/1"],
+            "match_records": {
+                "https://x.com/a/1": {"role_family": {"verdict": "matched"}}
+            },
+            "prefs": {
+                "role_family": {"values": ["ml_engineering"], "strength": "hard"}
+            },
+            "prefs_fingerprint": "fp-abc",
+        }
+
+    monkeypatch.setattr(chat_routes, "run_agent", fake_run_agent)
+    app.state.agent_graph = object()
+
+    await client.post(
+        "/api/auth/signup", json={"email": "a@b.com", "password": "pw12345678"}
+    )
+    resp = await client.post(
+        "/api/chat", json={"message": "ml roles", "conversation_id": "c1"}
+    )
+    assert resp.status_code == 200
+
+    served = (await db_session.scalars(select(ServedJob))).all()
+    assert len(served) == 1
+    assert served[0].prefs_fingerprint == "fp-abc"
+    assert served[0].match_record["role_family"]["verdict"] == "matched"

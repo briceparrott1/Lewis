@@ -6,6 +6,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from lewis_api.agent import prefs_model
 from lewis_api.agent.graph import run_agent
 from lewis_api.auth.deps import get_current_user
 from lewis_api.db.base import async_session_maker, get_session
@@ -33,8 +34,12 @@ async def chat(
     experience = (profile.experience if profile else {}) or {}
     prior_prefs = (profile.structured_prefs if profile else {}) or {}
     user_name = (profile.name if profile else None) or None
+    current_fp = prefs_model.fingerprint(prior_prefs)
     served_rows = await session.scalars(
-        select(ServedJob.job_key).where(ServedJob.user_id == user.id)
+        select(ServedJob.job_key).where(
+            ServedJob.user_id == user.id,
+            ServedJob.prefs_fingerprint == current_fp,
+        )
     )
     served_keys = list(served_rows)
     graph = request.app.state.agent_graph
@@ -44,6 +49,8 @@ async def chat(
     async def gen():
         newly_served: list[str] = []
         final_prefs = prior_prefs
+        match_records: dict = {}
+        final_fp = current_fp
         async for event in run_agent(
             graph,
             user_id=str(user_id),
@@ -57,7 +64,13 @@ async def chat(
         ):
             if event["type"] == "done":
                 newly_served = event.get("served_keys", [])
+                match_records = event.get("match_records", {})
                 final_prefs = event.get("prefs", prior_prefs)
+                final_fp = event.get("prefs_fingerprint", current_fp)
+                if not isinstance(newly_served, list):
+                    newly_served = []
+                if not isinstance(match_records, dict):
+                    match_records = {}
             yield _frame(event)
 
         # Use a fresh, request-independent session: the request-scoped `session`
@@ -68,7 +81,14 @@ async def chat(
         deduped = list(dict.fromkeys(newly_served))
         async with async_session_maker() as write_session:
             for key in deduped:
-                write_session.add(ServedJob(user_id=user_id, job_key=key))
+                write_session.add(
+                    ServedJob(
+                        user_id=user_id,
+                        job_key=key,
+                        prefs_fingerprint=final_fp,
+                        match_record=match_records.get(key, {}),
+                    )
+                )
             try:
                 write_profile = await write_session.get(UserProfile, user_id)
                 if write_profile is None:
