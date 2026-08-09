@@ -8,6 +8,11 @@ def test_get_returns_values_and_strength_with_unstated_default():
     assert pm.get(prefs, "locations") == ([], "unstated")
 
 
+def test_get_treats_empty_values_as_unstated_regardless_of_strength():
+    prefs = {"locations": {"values": [], "strength": "hard"}}
+    assert pm.get(prefs, "locations") == ([], "unstated")
+
+
 def test_merge_adds_new_fields():
     merged = pm.merge({}, {"locations": {"values": ["NYC"], "strength": "soft"}}, [])
     assert pm.get(merged, "locations") == (["NYC"], "soft")
@@ -35,6 +40,12 @@ def test_fingerprint_ignores_soft_and_unstated_changes():
 def test_fingerprint_changes_when_a_hard_preference_changes():
     a = {"locations": {"values": ["NYC"], "strength": "hard"}}
     b = {"locations": {"values": ["SF"], "strength": "hard"}}
+    assert pm.fingerprint(a) != pm.fingerprint(b)
+
+
+def test_fingerprint_changes_when_strength_flips_with_same_values():
+    a = {"locations": {"values": ["NYC"], "strength": "soft"}}
+    b = {"locations": {"values": ["NYC"], "strength": "hard"}}
     assert pm.fingerprint(a) != pm.fingerprint(b)
 
 
