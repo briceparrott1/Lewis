@@ -2,7 +2,7 @@ import pytest
 from sqlalchemy import select
 
 import lewis_api.chat.routes as chat_routes
-from lewis_api.db.models import ServedJob
+from lewis_api.db.models import ServedJob, UserProfile
 from lewis_api.main import app
 
 
@@ -178,3 +178,163 @@ async def test_served_jobs_persist_fingerprint_and_match_record(
     assert len(served) == 1
     assert served[0].prefs_fingerprint == "fp-abc"
     assert served[0].match_record["role_family"]["verdict"] == "matched"
+
+
+@pytest.mark.asyncio
+async def test_reserve_after_hard_pref_change_upserts_and_survives_alongside_prefs(
+    client, db_session, monkeypatch
+):
+    """Fix round 1 / C1 regression test.
+
+    Before the fix: re-serving the same job under a new fingerprint hit the
+    `(user_id, job_key)` primary key, raised IntegrityError inside the same
+    transaction as the prefs write, and the rollback silently discarded the
+    user's just-stated preference change (200 to the client, prefs reverted
+    server-side). This proves both halves are fixed: the served_job row is
+    upserted (one row, new fingerprint) and the prefs update survives."""
+    events = []
+
+    async def fake_run_agent(graph, **kwargs):
+        yield events.pop(0)
+
+    monkeypatch.setattr(chat_routes, "run_agent", fake_run_agent)
+    app.state.agent_graph = object()
+
+    await client.post(
+        "/api/auth/signup", json={"email": "reserve@e.com", "password": "hunter22"}
+    )
+
+    # Turn 1: hard pref A, serves job X under fingerprint A.
+    events.append(
+        {
+            "type": "done",
+            "count": 1,
+            "served_keys": ["https://x.com/a/1"],
+            "match_records": {"https://x.com/a/1": {"role_family": "matched"}},
+            "prefs": {
+                "role_family": {"values": ["ml_engineering"], "strength": "hard"}
+            },
+            "prefs_fingerprint": "fp-A",
+        }
+    )
+    r1 = await client.post(
+        "/api/chat", json={"message": "ml roles", "conversation_id": "c1"}
+    )
+    assert r1.status_code == 200
+
+    db_session.expire_all()
+    served = (await db_session.scalars(select(ServedJob))).all()
+    assert len(served) == 1
+    assert served[0].prefs_fingerprint == "fp-A"
+
+    # Turn 2: user changes the hard pref to B — job X is eligible again and
+    # gets re-served under fingerprint B.
+    events.append(
+        {
+            "type": "done",
+            "count": 1,
+            "served_keys": ["https://x.com/a/1"],
+            "match_records": {"https://x.com/a/1": {"role_family": "matched"}},
+            "prefs": {
+                "role_family": {"values": ["backend_engineering"], "strength": "hard"}
+            },
+            "prefs_fingerprint": "fp-B",
+        }
+    )
+    r2 = await client.post(
+        "/api/chat", json={"message": "actually backend roles", "conversation_id": "c1"}
+    )
+    assert r2.status_code == 200
+
+    # The served_job row was upserted, not duplicated or rejected.
+    db_session.expire_all()
+    served = (await db_session.scalars(select(ServedJob))).all()
+    assert len(served) == 1
+    assert served[0].job_key == "https://x.com/a/1"
+    assert served[0].prefs_fingerprint == "fp-B"
+
+    # The preference change survives — this is the part that used to be
+    # silently rolled back by the served_job IntegrityError.
+    prof = await client.get("/api/profile")
+    assert prof.json()["structured_prefs"] == {
+        "role_family": {"values": ["backend_engineering"], "strength": "hard"}
+    }
+
+
+@pytest.mark.asyncio
+async def test_malformed_served_key_element_does_not_void_the_turns_persistence(
+    client, db_session, monkeypatch
+):
+    """Fix round 1 / I1 regression test. A non-string element in served_keys
+    used to raise inside the shared write transaction, discarding the valid
+    served key AND the prefs update for the whole turn. Filtering per
+    element (not just checking the list container) fixes this."""
+
+    async def fake_run_agent(graph, **kwargs):
+        yield {
+            "type": "done",
+            "count": 2,
+            "served_keys": ["https://x.com/a/1", 5],
+            "match_records": {"https://x.com/a/1": {"role_family": "matched"}},
+            "prefs": {
+                "role_family": {"values": ["ml_engineering"], "strength": "hard"}
+            },
+            "prefs_fingerprint": "fp-abc",
+        }
+
+    monkeypatch.setattr(chat_routes, "run_agent", fake_run_agent)
+    app.state.agent_graph = object()
+
+    await client.post(
+        "/api/auth/signup", json={"email": "malformed@e.com", "password": "hunter22"}
+    )
+    resp = await client.post(
+        "/api/chat", json={"message": "ml roles", "conversation_id": "c1"}
+    )
+    assert resp.status_code == 200
+
+    served = (await db_session.scalars(select(ServedJob))).all()
+    assert [s.job_key for s in served] == ["https://x.com/a/1"]
+
+    prof = await client.get("/api/profile")
+    assert prof.json()["structured_prefs"] == {
+        "role_family": {"values": ["ml_engineering"], "strength": "hard"}
+    }
+
+
+@pytest.mark.asyncio
+async def test_chat_tolerates_a_legacy_flat_structured_prefs_row(
+    client, db_session, monkeypatch
+):
+    """Fix round 1 / I2 regression test. A `structured_prefs` row written
+    before the strength-carrying shape existed (bare lists per field) used to
+    crash `prefs_model.fingerprint()` with AttributeError, 500ing every chat
+    request for that user with no migration path. `prefs_model.get()` now
+    degrades a non-dict entry to unstated instead of raising."""
+    signup = await client.post(
+        "/api/auth/signup", json={"email": "legacy@e.com", "password": "hunter22"}
+    )
+    user_id = signup.json()["id"]
+
+    db_session.add(
+        UserProfile(
+            user_id=user_id,
+            structured_prefs={
+                "role_keywords": ["fde"],
+                "locations": ["SF"],
+                "seniority": "senior",
+            },
+        )
+    )
+    await db_session.commit()
+
+    async def fake_run_agent(graph, **kwargs):
+        yield {"type": "done", "count": 0, "served_keys": []}
+
+    monkeypatch.setattr(chat_routes, "run_agent", fake_run_agent)
+    app.state.agent_graph = object()
+
+    resp = await client.post(
+        "/api/chat", json={"message": "anything", "conversation_id": "c1"}
+    )
+    assert resp.status_code == 200

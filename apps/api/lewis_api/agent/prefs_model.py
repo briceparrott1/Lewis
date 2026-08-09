@@ -27,6 +27,14 @@ PREF_FIELDS = tuple(_WEIGHTS)
 
 def get(prefs: dict, field: str) -> tuple[list, str]:
     entry = prefs.get(field) or {}
+    if not isinstance(entry, dict):
+        # Legacy rows stored a bare list per field (pre-dates the
+        # strength-carrying shape). Treat anything that isn't the expected
+        # {"values": [...], "strength": ...} shape as unstated rather than
+        # raising, so a leftover legacy `structured_prefs` row degrades
+        # gracefully instead of 500ing every caller (fingerprint,
+        # completeness, merge, ...).
+        return [], "unstated"
     values = entry.get("values") or []
     strength = entry.get("strength", "unstated")
     if not values:

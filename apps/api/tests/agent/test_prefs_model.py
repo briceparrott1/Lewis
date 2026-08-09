@@ -13,6 +13,21 @@ def test_get_treats_empty_values_as_unstated_regardless_of_strength():
     assert pm.get(prefs, "locations") == ([], "unstated")
 
 
+def test_get_degrades_a_legacy_bare_list_entry_to_unstated():
+    """Rows written before the strength-carrying shape stored a bare list per
+    field (e.g. {"locations": ["SF"]}). `get` must not raise on these."""
+    legacy = {"role_keywords": ["fde"], "locations": ["SF"], "seniority": "senior"}
+    assert pm.get(legacy, "locations") == ([], "unstated")
+    assert pm.get(legacy, "seniority") == ([], "unstated")
+    assert pm.get(legacy, "role_keywords") == ([], "unstated")
+
+
+def test_fingerprint_and_completeness_tolerate_a_legacy_flat_prefs_dict():
+    legacy = {"role_keywords": ["fde"], "locations": ["SF"], "seniority": "senior"}
+    assert pm.fingerprint(legacy) == pm.fingerprint({})
+    assert pm.completeness(legacy) == 0.0
+
+
 def test_merge_adds_new_fields():
     merged = pm.merge({}, {"locations": {"values": ["NYC"], "strength": "soft"}}, [])
     assert pm.get(merged, "locations") == (["NYC"], "soft")
