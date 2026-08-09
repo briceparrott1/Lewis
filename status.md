@@ -32,14 +32,14 @@
 | 1 | Taxonomy module | ✅ complete — `e119608`, review clean |
 | 2 | Schema: companies, jobs, profile/served columns | ✅ complete — `b618b3f`, migration `781953e7bc0d` |
 | 3 | Normalize + repository (upsert, sweep-close) | ✅ complete — `5238350`, 2 findings fixed |
-| 4 | LLM tagger | 🔁 `ec4caec` + fix round 2 in flight |
-| 5 | Ingestion pipeline | ⬜ not started |
+| 4 | LLM tagger | ✅ complete — `92e74eb`, 3 findings fixed over 2 rounds |
+| 5 | Ingestion pipeline | 🔁 in flight |
 | 6 | Seed script + golden fixture corpus | ⬜ **spends real API budget** (~$2–3, `--boards 90`) |
 | 7–11 | Matching (prefs model, experience, scorer, query, `match()`) | ⬜ not started |
 | 12–17 | Graph (classify, routing, clarify, narrate, rebuild, wire) | ⬜ not started |
 | 18 | Live smoke test | ⬜ **spends real API budget** |
 
-Suite is at **109 passing** (baseline was 91), black + ruff clean at every commit.
+Suite is at **110 passing** (baseline was 91), black + ruff clean at every commit.
 
 ### Standing decisions made this session (do not re-litigate)
 
