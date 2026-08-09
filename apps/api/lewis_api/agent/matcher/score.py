@@ -47,6 +47,11 @@ def _verdict(job_value, wanted: list) -> str:
     if job_value in (None, "", "unknown", []):
         return "unknown"
     if isinstance(job_value, list):
+        # Raw set intersection, no lowercasing: safe only because both the
+        # tagger and resume extractor already constrain list facets (e.g.
+        # skill_tags) to taxonomy.SKILLS' lowercase vocabulary. A future
+        # classifier that populates skill_tags preferences from free-form
+        # text must normalize case itself, or matches will silently miss.
         return "matched" if set(job_value) & set(wanted) else "mismatched"
     lowered = {str(w).lower() for w in wanted}
     return "matched" if str(job_value).lower() in lowered else "mismatched"

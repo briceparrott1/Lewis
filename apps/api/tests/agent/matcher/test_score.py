@@ -35,6 +35,7 @@ def test_soft_mismatch_does_not_exclude_but_scores_down():
     mismatched, record = score_job(JOB, prefs, {})
     assert mismatched < matched
     assert record["role_family"]["verdict"] == "mismatched"
+    assert record["role_family"]["contribution"] == -2.5  # -weight / 2
 
 
 def test_unknown_job_facet_never_excludes_even_for_a_hard_pref():
@@ -58,10 +59,59 @@ def test_experience_overlap_raises_score_but_never_excludes():
     with_exp, record = score_job(JOB, prefs, {"skills": ["python", "pytorch"]})
     assert with_exp > without
     assert record["experience_skills"]["verdict"] == "matched"
+    assert record["experience_skills"]["contribution"] == 3.0  # 1.5 * 2 overlap
 
-    mismatched_exp, _ = score_job(JOB, prefs, {"skills": ["sales"]})
+    mismatched_exp, mismatched_record = score_job(JOB, prefs, {"skills": ["sales"]})
     assert passes_hard(JOB, prefs) is True  # experience never excludes
+    assert mismatched_record["experience_skills"]["verdict"] == "mismatched"
+    assert mismatched_record["experience_skills"]["contribution"] == 0.0
+    # A mismatch withholds credit, it never subtracts below the no-experience case.
+    assert mismatched_exp == without
     assert mismatched_exp <= with_exp
+
+
+def test_locations_matches_free_text_city_case_insensitively():
+    # locations is the one facet the user supplies as free text (a city
+    # name) rather than a closed taxonomy value, so it's worth its own case.
+    prefs = _pref("locations", ["san francisco"], "soft")
+    _, record = score_job(JOB, prefs, {})
+    assert record["locations"]["verdict"] == "matched"
+    assert record["locations"]["contribution"] == 2.5  # +weight
+
+
+def test_locations_mismatch_scores_down():
+    prefs = _pref("locations", ["New York"], "soft")
+    _, record = score_job(JOB, prefs, {})
+    assert record["locations"]["verdict"] == "mismatched"
+    assert record["locations"]["contribution"] == -1.25  # -weight / 2
+
+
+def test_seniority_match_scores_up():
+    prefs = _pref("seniority", ["senior"], "soft")
+    _, record = score_job(JOB, prefs, {})
+    assert record["seniority"]["verdict"] == "matched"
+    assert record["seniority"]["contribution"] == 1.5  # +weight
+
+
+def test_seniority_mismatch_scores_down():
+    prefs = _pref("seniority", ["staff"], "soft")
+    _, record = score_job(JOB, prefs, {})
+    assert record["seniority"]["verdict"] == "mismatched"
+    assert record["seniority"]["contribution"] == -0.75  # -weight / 2
+
+
+def test_industry_match_scores_up():
+    prefs = _pref("industry", ["ai_ml"], "soft")
+    _, record = score_job(JOB, prefs, {})
+    assert record["industry"]["verdict"] == "matched"
+    assert record["industry"]["contribution"] == 1.0  # +weight
+
+
+def test_industry_mismatch_scores_down():
+    prefs = _pref("industry", ["fintech"], "soft")
+    _, record = score_job(JOB, prefs, {})
+    assert record["industry"]["verdict"] == "mismatched"
+    assert record["industry"]["contribution"] == -0.5  # -weight / 2
 
 
 def test_unstated_preferences_contribute_nothing():
