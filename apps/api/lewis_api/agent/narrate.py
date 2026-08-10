@@ -35,8 +35,23 @@ def fallback_text(n: int) -> str:
     return f"I found {n} job{'s' if n != 1 else ''} matching your search."
 
 
+# How each match-record facet reads in a one-line reason.
+_FACET_LABELS = {
+    "role_family": "role",
+    "locations": "location",
+    "work_mode": "work mode",
+    "seniority": "seniority",
+    "skill_tags": "skills",
+    "industry": "industry",
+    "experience_skills": "skills from your resume",
+}
+
+
 def _verdicts(result: dict, verdict: str) -> list[str]:
     match_record = result.get("match_record")
+    # A result reaching narration without a match record shouldn't be
+    # possible, but this is the fallback path for a failed turn — raising here
+    # would replace a degraded answer with no answer at all.
     if not isinstance(match_record, dict):
         return []
     return [
@@ -44,6 +59,19 @@ def _verdicts(result: dict, verdict: str) -> list[str]:
         for facet, entry in match_record.items()
         if isinstance(entry, dict) and entry.get("verdict") == verdict
     ]
+
+
+def reason_text(result: dict) -> str:
+    """The per-job explanation, read straight off the match record.
+
+    Deterministic on purpose: it is shown beside every result and stored with
+    a saved job, so it must survive without an LLM call — and it can only ever
+    name facets the matcher actually matched.
+    """
+    matched = [_FACET_LABELS.get(f, f) for f in _verdicts(result, "matched")]
+    if not matched:
+        return "The closest fit to what you've told me so far."
+    return f"Matches on {', '.join(matched)}."
 
 
 def _compact(results: list[dict]) -> list[dict]:

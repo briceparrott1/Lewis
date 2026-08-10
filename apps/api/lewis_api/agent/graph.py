@@ -12,6 +12,7 @@ from lewis_api.agent.matcher.run import match
 from lewis_api.agent.matcher.score import UNKNOWN_SENTINELS
 from lewis_api.agent.narrate import (
     fallback_text,
+    reason_text,
     stream_job_explanation,
     stream_narrative_results,
 )
@@ -70,6 +71,18 @@ def _known_values(value) -> list:
     if isinstance(value, list):
         return [v for v in value if v and v not in UNKNOWN_SENTINELS]
     return [value] if value and value not in UNKNOWN_SENTINELS else []
+
+
+def _for_client(job: dict) -> dict:
+    """Add the two display fields the SPA reads (apps/web/src/types.ts).
+
+    The matcher works in facet columns and match records; a result the user
+    sees needs a location string and a sentence saying why it's here. This is
+    the single boundary where that translation happens — and the same dict is
+    what the SPA POSTs back to /api/jobs, so it has to satisfy
+    schemas.SavedJobIn.
+    """
+    return {**job, "location": job.get("location_city"), "reason": reason_text(job)}
 
 
 def build_graph(llm, session_maker, checkpointer):
@@ -195,7 +208,7 @@ def build_graph(llm, session_maker, checkpointer):
 
     async def respond_node(state: AgentState) -> dict:
         writer = get_stream_writer()
-        results = state.get("results", [])
+        results = [_for_client(job) for job in state.get("results", [])]
         writer({"type": "status", "text": "Writing up what I found…"})
         text = await _stream_text(
             writer,

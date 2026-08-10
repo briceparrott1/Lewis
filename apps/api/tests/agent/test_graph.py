@@ -102,6 +102,11 @@ async def test_complete_prefs_search_and_emit_results(graph):
     result = next(e for e in events if e["type"] == "result")
     assert result["job"]["match_record"]["role_family"]["verdict"] == "matched"
     assert events[-1]["prefs_fingerprint"]
+    # The SPA renders `location` and `reason` and POSTs the whole job back to
+    # /api/jobs, so both have to be on the wire (they're derived from
+    # location_city and the match record — see graph._for_client).
+    assert result["job"]["location"] == "San Francisco"
+    assert result["job"]["reason"].startswith("Matches on ")
 
 
 async def test_thin_preferences_clarify_instead_of_searching(graph):
