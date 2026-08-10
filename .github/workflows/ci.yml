@@ -51,3 +51,35 @@ jobs:
       - run: uv run ruff check .
       - run: uv run black --check .
       - run: uv run pytest -q
+
+  web:
+    runs-on: ubuntu-latest
+    env:
+      # Corepack otherwise prompts before downloading pnpm, which hangs CI.
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Resolves pnpm from the root package.json's `packageManager` field.
+      # Deliberately does NOT restate the version — one source of truth.
+      - run: corepack enable
+
+      - name: Locate the pnpm store
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: ${{ runner.os }}-pnpm-store-
+
+      # From the repo root: pnpm-lock.yaml is a workspace lockfile.
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter lewis-web typecheck
+      - run: pnpm --filter lewis-web test
+      # tsc -b && vite build catches failures tsc --noEmit does not.
+      - run: pnpm --filter lewis-web build
