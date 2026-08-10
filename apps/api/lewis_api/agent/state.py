@@ -50,6 +50,14 @@ class AgentState(TypedDict, total=False):
     offered_relaxations: list[str]
     offered_relaxations_for: str | None
 
+    # The resume-derived proposal already put to the user, serialized. Nothing
+    # else clears `_proposals()` — it stays non-empty for as long as the resume
+    # suggests a role the user hasn't stated — so without this latch the same
+    # question fires on 2 of every 3 turns forever (the clarify cap is the only
+    # thing that ever lets a search through). Keyed by the proposal itself, so
+    # a new resume that suggests something different asks again.
+    proposals_offered: str | None
+
     results: list[RankedJob]
     shown: list[RankedJob]
     clarify_question: str | None

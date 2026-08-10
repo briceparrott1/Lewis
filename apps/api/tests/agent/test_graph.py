@@ -461,3 +461,79 @@ async def test_resume_derived_proposals_never_merge_into_prefs(graph):
     assert "role_family" not in done["prefs"]
     assert "skill_tags" not in done["prefs"]
     assert "seniority" not in done["prefs"]
+
+
+# --- Final review, I2: the resume proposal is asked once, not forever -------
+#
+# `_proposals()` is non-empty for as long as the resume suggests a role family
+# the user hasn't stated, and nothing cleared it. `search_node` resets
+# `clarify_count`, so routing went clarify / clarify / search / clarify /
+# clarify / search... — the identical question on 2 of every 3 turns, with no
+# escape but stating a role_family. Declining didn't help.
+
+CAREER_CHANGER = {
+    "role_families": ["design"],
+    "skills": ["figma"],
+    "seniority": "senior",
+}
+
+
+async def _turn(graph, message, prefs, experience):
+    return [
+        e
+        async for e in run_agent(
+            graph,
+            user_id="u1",
+            resume_text="",
+            experience=experience,
+            prior_prefs=prefs,
+            served_keys=[],
+            message=message,
+            thread_id="u1:c1",
+            user_name="Brice",
+        )
+    ]
+
+
+async def test_the_resume_proposal_question_is_asked_only_once(graph):
+    graph_module, maker = graph
+    # ReasonEchoLLM echoes the clarify prompt, so a turn's clarify reason is
+    # observable — "reason: resume_proposal" vs some other question.
+    llm = ReasonEchoLLM([{"intent": "state_preferences", "prefs_stated": {}}] * 9)
+    g = graph_module.build_graph(llm, maker, MemorySaver())
+
+    prefs: dict = {}
+    reasons = []
+    for _ in range(9):
+        events = await _turn(g, "I'm not sure yet", prefs, CAREER_CHANGER)
+        prefs = next(e for e in events if e["type"] == "done")["prefs"]
+        clarify = next((e for e in events if e["type"] == "clarify"), None)
+        if clarify and "reason: resume_proposal" in clarify["question"]:
+            reasons.append("resume_proposal")
+
+    assert len(reasons) == 1, reasons
+
+
+async def test_a_new_resume_with_a_different_proposal_asks_again(graph):
+    graph_module, maker = graph
+    llm = ReasonEchoLLM([{"intent": "state_preferences", "prefs_stated": {}}] * 4)
+    g = graph_module.build_graph(llm, maker, MemorySaver())
+
+    asked = 0
+    # Turns 2 and 3 exhaust the clarify cap and search, which is what resets
+    # `clarify_count` — turn 4 is a fresh turn with a genuinely new proposal.
+    experiences = [
+        CAREER_CHANGER,
+        CAREER_CHANGER,
+        CAREER_CHANGER,
+        {**CAREER_CHANGER, "role_families": ["ml_engineering"]},  # new resume
+    ]
+    prefs: dict = {}
+    for experience in experiences:
+        events = await _turn(g, "I'm not sure yet", prefs, experience)
+        prefs = next(e for e in events if e["type"] == "done")["prefs"]
+        clarify = next((e for e in events if e["type"] == "clarify"), None)
+        if clarify and "reason: resume_proposal" in clarify["question"]:
+            asked += 1
+
+    assert asked == 2  # once per distinct proposal, not once per turn

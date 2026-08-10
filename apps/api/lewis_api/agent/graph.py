@@ -1,3 +1,4 @@
+import json
 import logging
 from collections.abc import AsyncIterator
 
@@ -73,6 +74,15 @@ def _known_values(value) -> list:
     return [value] if value and value not in UNKNOWN_SENTINELS else []
 
 
+def _proposal_key(proposals: dict) -> str:
+    """Identity of a resume-derived proposal, for the ask-once latch.
+
+    Keying on the proposal's content rather than on a boolean means a new
+    resume clears the latch exactly when it changes what would be proposed.
+    """
+    return json.dumps(proposals, sort_keys=True, separators=(",", ":"))
+
+
 def _for_client(job: dict) -> dict:
     """Add the two display fields the SPA reads (apps/web/src/types.ts).
 
@@ -115,7 +125,13 @@ def build_graph(llm, session_maker, checkpointer):
         }
 
     def _proposals(state: AgentState) -> dict:
-        """Resume-derived proposals, only while the user hasn't stated a role.
+        """Resume-derived proposals still worth putting to the user.
+
+        Empty once the user has stated a role family — that was the question —
+        and empty once this exact proposal has already been asked about.
+        Nothing else ever clears it, and `search_node` resets `clarify_count`,
+        so without the latch the identical question fires on 2 of every 3
+        turns forever, with no escape but stating a role family.
 
         Read-only: these are never merged into `state["prefs"]` here or
         anywhere downstream. They only ever flow into a clarify *question* —
@@ -124,7 +140,10 @@ def build_graph(llm, session_maker, checkpointer):
         """
         if prefs_model.get(state.get("prefs", {}), "role_family")[0]:
             return {}
-        return suggest_prefs(state.get("experience", {}))
+        proposals = suggest_prefs(state.get("experience", {}))
+        if _proposal_key(proposals) == state.get("proposals_offered"):
+            return {}
+        return proposals
 
     def route_node(state: AgentState) -> str:
         return route(
@@ -137,9 +156,10 @@ def build_graph(llm, session_maker, checkpointer):
 
     async def clarify_node(state: AgentState) -> dict:
         writer = get_stream_writer()
+        proposals = _proposals(state)
         reason, detail = clarify_reason(
             state.get("prefs", {}),
-            proposals=_proposals(state),
+            proposals=proposals,
             thin_results_for=state.get("pending_offer"),
         )
         text = await _stream_text(
@@ -155,6 +175,11 @@ def build_graph(llm, session_maker, checkpointer):
             "clarify_count": state.get("clarify_count", 0) + 1,
             "clarify_question": text,
             "pending_offer": detail if reason == "relaxation" else None,
+            "proposals_offered": (
+                _proposal_key(proposals)
+                if reason == "resume_proposal"
+                else state.get("proposals_offered")
+            ),
         }
 
     async def search_node(state: AgentState) -> dict:
