@@ -1,7 +1,7 @@
 # tests/agent/test_classify.py
 import logging
 
-from lewis_api.agent import taxonomy
+from lewis_api.agent import prefs_model, taxonomy
 from lewis_api.agent.classify import INTENTS, _clean_stated, _schema, classify
 
 
@@ -128,6 +128,35 @@ def test_schema_constrains_enum_backed_fields_to_taxonomy():
     # locations is deliberately free text — no enum constraint.
     location_items = props["locations"]["properties"]["values"]["items"]
     assert location_items == {"type": "string"}
+
+
+def test_clean_stated_drops_non_string_elements_on_the_vocab_less_field():
+    """`locations` has no vocab, so nothing else filters its elements. A
+    non-string survivor reaches prefs_model.fingerprint()'s sorted() and
+    raises TypeError mid-turn, uncaught."""
+    out = _clean_stated(
+        {"locations": {"values": ["san francisco", 5], "strength": "hard"}}
+    )
+    assert out["locations"]["values"] == ["san francisco"]
+    prefs_model.fingerprint({**out})  # would raise before the element guard
+
+
+def test_clean_stated_drops_unhashable_elements_without_raising():
+    """The vocab check is a `in frozenset` test, so an unhashable element
+    raised `TypeError: unhashable type` inside the guard itself."""
+    stated = {
+        "role_family": {
+            "values": [["backend_engineering"], {"a": 1}],
+            "strength": "hard",
+        },
+        "locations": {"values": [["nyc"]], "strength": "soft"},
+    }
+    assert _clean_stated(stated) == {}
+
+
+def test_clean_stated_rejects_an_unrecognized_strength():
+    stated = {"locations": {"values": ["nyc"], "strength": "mandatory"}}
+    assert _clean_stated(stated)["locations"]["strength"] == "soft"
 
 
 def test_clean_stated_drops_and_logs_human_readable_role_family(caplog):

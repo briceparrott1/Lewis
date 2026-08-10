@@ -98,6 +98,12 @@ def _clean_stated(stated: dict) -> dict:
     enum-backed fields; this is the backstop for a model that ignores the
     enum, or a malformed response shape. A dropped in-scope value is logged
     — the user said it, and silently discarding it should never be invisible.
+
+    Elements are filtered to strings *before* the vocab check, unconditionally.
+    `locations` deliberately has no vocab, so it is the one field where a
+    non-string element would otherwise survive all the way to
+    `prefs_model.fingerprint()`'s `sorted()` and raise there, uncaught, mid-turn
+    — and an unhashable element would raise inside the vocab check itself.
     """
     if not isinstance(stated, dict):
         stated = {}
@@ -105,9 +111,8 @@ def _clean_stated(stated: dict) -> dict:
     for field, entry in stated.items():
         if field not in prefs_model.PREF_FIELDS or not isinstance(entry, dict):
             continue
-        values = entry.get("values")
-        if not isinstance(values, list):
-            values = []
+        raw = entry.get("values")
+        values = [v for v in raw if isinstance(v, str)] if isinstance(raw, list) else []
         vocab = _FIELD_VOCAB.get(field)
         if vocab is not None:
             kept = [v for v in values if v in vocab]
@@ -121,9 +126,13 @@ def _clean_stated(stated: dict) -> dict:
             values = kept
         if not values:
             continue
+        strength = entry.get("strength")
         out[field] = {
             "values": values,
-            "strength": entry.get("strength", "soft"),
+            # An unrecognized strength is not silently kept: downstream every
+            # comparison is `== "hard"`, so a typo would degrade to soft
+            # invisibly. Default to soft explicitly instead.
+            "strength": strength if strength in ("hard", "soft") else "soft",
         }
     return out
 
