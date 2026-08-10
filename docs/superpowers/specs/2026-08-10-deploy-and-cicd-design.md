@@ -15,11 +15,15 @@ currently does not exist.
    frontend tests, `ruff`, `black`, and `tsc` run only when someone remembers to run
    them locally. Nothing prevents a red commit from reaching `main`.
 2. **There is no deploy.** The app has never run anywhere but localhost.
-3. **The single-container build is quietly broken.** The root
-   [`Dockerfile`](../../../Dockerfile) copies `apps/web/pnpm-lock.yaml*`, which matches
-   nothing — the lockfile is a workspace lockfile at the repo root with `apps/web` as
-   its only importer. `pnpm install --frozen-lockfile` therefore fails over to an
-   unpinned `pnpm install`, so image builds are not reproducible.
+3. **Neither Dockerfile produces a reproducible build, and there are two of them.**
+   - The root [`Dockerfile`](../../../Dockerfile) copies `apps/web/pnpm-lock.yaml*`,
+     which matches nothing — the lockfile is a workspace lockfile at the repo root with
+     `apps/web` as its only importer. `pnpm install --frozen-lockfile` therefore fails
+     over to an unpinned `pnpm install`.
+   - [`apps/api/Dockerfile`](../../../apps/api/Dockerfile) copies `pyproject.toml` but
+     never `uv.lock`, so `uv sync --no-dev` resolves dependencies fresh on every build.
+   - Both use a permissive glob or an omission that fails silently. Nothing surfaces
+     either, because no CI builds an image.
 
 ## Goal
 
@@ -111,8 +115,10 @@ root** → `pnpm --filter lewis-web typecheck` → `test` → `build`. Install m
 root because the lockfile is a workspace lockfile. Running `build` matters: `tsc -b` and
 `vite build` catch failures `tsc --noEmit` does not.
 
-**Job `docker`** — builds the API image without pushing, so Dockerfile rot surfaces at
-PR time rather than at deploy time.
+**Job `docker`** — `docker build apps/api` without pushing, matching the build context
+Railway uses. This is what makes the two lockfile bugs in Problem 3 impossible to
+reintroduce: with `uv.lock` copied explicitly rather than globbed, a missing or stale
+lockfile fails the build, and CI runs that build on every PR.
 
 Caching on the `uv` cache and pnpm store, keyed on the respective lockfiles.
 
@@ -130,7 +136,11 @@ than worked around, because the only robust response is to make API changes
 it. Sequencing deploys would paper over skew right up until a rollback reverses the
 order.
 
-**Railway, API service.** Dockerfile build from the repo, auto-deploy on push to `main`.
+**Railway, API service.** Auto-deploy on push to `main`, configured explicitly rather
+than by autodetect: **Root Directory `apps/api`**, **Builder `Dockerfile`**, **Dockerfile
+Path `Dockerfile`**. The root directory sets the build context, which
+`apps/api/Dockerfile` depends on (`COPY pyproject.toml uv.lock ./`, `COPY . .`), and it
+scopes rebuilds so frontend-only commits do not redeploy the API.
 Health check `/api/health`. Custom domain `api.lewis.app`. Postgres as a database
 service in the **same project and region**, reached over the private network so queries
 do not incur egress.
@@ -202,8 +212,24 @@ New settings in [`config.py`](../../../apps/api/lewis_api/config.py):
    credentials). Delete the `_DIST` mount and SPA catch-all at lines 45–53.
 3. [`auth/routes.py:22`](../../../apps/api/lewis_api/auth/routes.py) — `_set_cookie`
    passes `domain=settings.cookie_domain`.
-4. [`Dockerfile`](../../../Dockerfile) — delete the `web` build stage entirely (Vercel
-   builds the SPA now); handle `$PORT`.
+4. **Consolidate to one Dockerfile.** Delete the root
+   [`Dockerfile`](../../../Dockerfile) and keep
+   [`apps/api/Dockerfile`](../../../apps/api/Dockerfile) as the single image definition,
+   repaired as below. Once Vercel builds the SPA, the root file's `web` stage builds an
+   artifact nobody uses, and what remains duplicates the `apps/api` one with a different
+   build context. Two Dockerfiles that build the same thing is exactly the parallel path
+   CLAUDE.md says to remove upstream rather than maintain.
+
+   The surviving file needs three fixes:
+
+   - **Copy `uv.lock` explicitly**, not via a glob. The glob is what let the root file's
+     missing pnpm lockfile pass silently; an explicit `COPY pyproject.toml uv.lock ./`
+     fails loudly if the lockfile is ever absent.
+   - **Split the dependency layer from the project layer** — `uv sync --no-dev
+     --no-install-project` before `COPY . .`, then `uv sync --no-dev` after. Installing
+     dependencies before the source exists is both the correct layer-caching order and
+     what makes `uv sync` viable with only `pyproject.toml` and `uv.lock` present.
+   - **Handle `$PORT`** (see below).
 
 **The `$PORT` change is required, not cosmetic.** The current `CMD` is exec-form with
 `--port 8000` hardcoded. Railway injects `$PORT` and routes to it, and exec form performs
@@ -259,9 +285,19 @@ dev loop.
 5. **Migrations pre-deploy, never in the entrypoint.** See CD.
 6. **Additive-only changes for both API contract and schema.** This is what makes
    rollback safe; see Rollback.
-7. **The web build stage leaves the Dockerfile rather than being fixed.** Fixing the
-   lockfile copy would produce a correct build of an artifact nobody uses. Removing the
-   stage also removes the `_DIST` mount, the Node dependency, and the bug at once.
+7. **The root Dockerfile is deleted rather than fixed, and `apps/api/Dockerfile`
+   survives.** Fixing the root file's lockfile copy would produce a correct build of an
+   artifact nobody uses. Deleting it removes the web stage, the `_DIST` mount, the Node
+   build dependency, and the pnpm bug in one move. `apps/api/Dockerfile` wins because its
+   build context is naturally scoped to what it builds, which also lets Railway scope
+   rebuilds — frontend-only commits stop redeploying the API.
+8. **Autodetect gets the monorepo wrong on both platforms, in opposite directions.**
+   Vercel guesses `apps/web` (wrong — the workspace lockfile lives at the root) and
+   Railway guesses `apps/web` too (wrong — the API is `apps/api`). Neither can infer this;
+   both need explicit root-directory configuration. A Railway service auto-named
+   `lewis-web` is the tell that it detected
+   [`apps/web/package.json`](../../../apps/web/package.json) and likely selected a Node
+   builder instead of the Dockerfile.
 
 ---
 
