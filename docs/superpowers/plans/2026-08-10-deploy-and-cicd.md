@@ -18,9 +18,12 @@
 - **Frontend commands run from the repo root**, always via `--filter`:
   `pnpm install --frozen-lockfile`, `pnpm --filter lewis-web typecheck`,
   `pnpm --filter lewis-web test`, `pnpm --filter lewis-web build`.
-  `pnpm-lock.yaml` is a **workspace** lockfile at the repo root with `apps/web`
-  as its only importer, and there is no root `package.json`. Installing from
-  inside `apps/web` is wrong and breaks `--frozen-lockfile`.
+  `pnpm-lock.yaml` is a **workspace** lockfile at the repo root; installs
+  resolve the whole workspace from there, never from inside `apps/web`.
+- **Task 2 adds the root `package.json` a pnpm workspace should always have
+  had.** Until it lands, corepack has no `packageManager` field to resolve and
+  both deploy platforms mis-autodetect `apps/web` as the project root. Every
+  task after Task 2 assumes it exists.
 - **Baseline to preserve:** 221 backend tests, 39 frontend tests, `ruff` and
   `black` clean, `tsc --noEmit` clean. No task may reduce these numbers except
   where it explicitly deletes a named test.
@@ -45,10 +48,10 @@
 
 | Phase | Tasks | Nature | Blocked on |
 |---|---|---|---|
-| 1 — CI | 1–4 | Pure code, except the branch-protection step in Task 4 | Nothing. **Independently mergeable.** |
-| 2 — Backend code | 5–7 | Pure code | Phase 1 merged (so CI gates it) |
-| 3 — Frontend code | 8 | Pure code | Nothing (parallel with Phase 2) |
-| 4 — Platform & verification | 9–13 | Mostly **manual dashboard/DNS work** | Domain DNS access, Railway account, Vercel account |
+| 1 — CI & workspace | 1–5 | Pure code, except the branch-protection step in Task 5 | Nothing. **Independently mergeable.** |
+| 2 — Backend code | 6–8 | Pure code | Phase 1 merged (so CI gates it) |
+| 3 — Frontend code | 9 | Pure code | Nothing (parallel with Phase 2) |
+| 4 — Platform & verification | 10–14 | Mostly **manual dashboard/DNS work** | Domain DNS access, Railway account, Vercel account |
 
 Phase 1 is the highest-value half and has no dependency on the domain, DNS, or
 any hosting platform. **Merge it on its own** before starting Phase 2. Right
@@ -62,13 +65,19 @@ and hand the checklist back.
 
 **Created:**
 - `.github/workflows/ci.yml` — the only CI workflow
+- `package.json` (repo root) — the pnpm workspace manifest, carrying
+  `packageManager`
 - `apps/api/.dockerignore` — keeps the host `.venv` out of the build context
 - `apps/api/tests/test_config.py` — settings validators
 - `apps/api/tests/test_cors.py` — CORS preflight behavior
 - `apps/web/src/vite-env.d.ts` — types `import.meta.env.VITE_API_URL`
-- `vercel.json` — SPA fallback rewrite
+- `apps/web/vercel.json` — SPA fallback rewrite (in `apps/web`, not the repo
+  root: Vercel reads `vercel.json` from the project's **Root Directory**, which
+  Task 11 sets to `apps/web`)
 
 **Modified:**
+- `pnpm-lock.yaml` — gains a `.: {}` root importer entry (2 lines) once the
+  root manifest exists; see Task 2
 - `apps/api/lewis_api/config.py` — `cors_origins`, `database_url` normalizer,
   container-safe `env_file`, `max_results` reconciliation
 - `apps/api/lewis_api/main.py` — `create_app()` factory + `CORSMiddleware`;
@@ -86,10 +95,16 @@ and hand the checklist back.
 
 ---
 
-# Phase 1 — CI
+# Phase 1 — CI and the workspace manifest
 
 Nothing here depends on the domain or on any hosting platform. This phase is
 meant to be merged on its own.
+
+Task 2 (the root `package.json`) sits inside this phase rather than alongside
+the frontend work because Task 3's `web` job depends on it: `corepack enable`
+has nothing to resolve without the `packageManager` field. Its other two
+payoffs — correct autodetection on Vercel and Railway — land later, in
+Tasks 10 and 11.
 
 ## Task 1: CI workflow with the `api` job
 
@@ -98,8 +113,8 @@ meant to be merged on its own.
 
 **Interfaces:**
 - Consumes: nothing.
-- Produces: a workflow named `CI` with a job id `api`. Tasks 2 and 3 add jobs
-  `web` and `docker` to the same file; Task 4 requires all three as status
+- Produces: a workflow named `CI` with a job id `api`. Tasks 3 and 4 add jobs
+  `web` and `docker` to the same file; Task 5 requires all three as status
   checks.
 
 The `postgres:16` service credentials (`lewis` / `lewis_local_dev` / `lewis`)
@@ -206,25 +221,147 @@ git commit -m "ci: add CI workflow with the api job (postgres service, ruff, bla
 
 ---
 
-## Task 2: `web` job
+## Task 2: Root `package.json` — the manifest a pnpm workspace should have
+
+**Files:**
+- Create: `package.json` (repo root)
+- Modify: `pnpm-lock.yaml` (a 2-line addition — see Step 3)
+
+**Interfaces:**
+- Consumes: nothing.
+- Produces: `"packageManager": "pnpm@11.20.0"` at the repo root. Task 3's
+  `corepack enable` resolves the pnpm version from it, and Task 11 configures
+  Vercel's Root Directory as `apps/web` on the strength of it.
+
+The repo has `pnpm-workspace.yaml` and a root lockfile but **no root
+manifest**. That single omission is the shared root cause of three symptoms
+this plan would otherwise work around separately:
+
+1. Vercel autodetects `apps/web` — with no root manifest, an `apps/web`-rooted
+   install finds no lockfile, so `--frozen-lockfile` breaks. The workaround was
+   forcing Root Directory to the repo root.
+2. Railway auto-names its service `lewis-web`, having found
+   `apps/web/package.json` as the only manifest in the repo.
+3. CI has no `packageManager` field for corepack to resolve, so the pnpm
+   version has to be restated in the workflow.
+
+Fix it upstream once. Per CLAUDE.md, prefer altering something upstream over
+bolting on another exception — three exceptions here collapse into one file.
+
+**This task modifies the lockfile, and that is expected.** Adding a root
+manifest makes the workspace root a package, so pnpm records it as an importer.
+The change is exactly two lines (`.: {}` under `importers:`) and is purely
+additive — no dependency, version, or resolution changes. Verified: with both
+files committed, a clean `pnpm install --frozen-lockfile` leaves the lockfile
+**byte-identical**. If your diff shows anything beyond those two lines, stop
+and surface it — that would be a real scope change.
+
+- [ ] **Step 1: Create the root manifest**
+
+```json
+{
+  "name": "lewis",
+  "private": true,
+  "packageManager": "pnpm@11.20.0"
+}
+```
+
+No `dependencies`, no `scripts`. The root package exists to name the workspace
+and pin the toolchain, not to hold code. `11.20.0` is the version in local use
+and matches `pnpm-lock.yaml`'s `lockfileVersion: '9.0'`.
+
+- [ ] **Step 2: Confirm corepack resolves the version from the manifest**
+
+```bash
+corepack enable
+cd /path/to/Lewis && corepack pnpm --version
+```
+
+Expected: `11.20.0`. This is corepack reading `packageManager`, not your global
+install — verified by pointing a throwaway manifest at a different version and
+watching the resolved version follow it.
+
+- [ ] **Step 3: Install, and inspect exactly what the lockfile gained**
+
+```bash
+pnpm install --frozen-lockfile
+git diff --stat pnpm-lock.yaml
+git diff pnpm-lock.yaml
+```
+
+Expected: `1 file changed, 2 insertions(+)`, and the diff is precisely:
+
+```diff
+ importers:
+
++  .: {}
++
+   apps/web:
+```
+
+**If the diff is larger than this, stop and report it** rather than committing.
+
+- [ ] **Step 4: Verify the steady state is stable**
+
+Re-run the install against the now-updated lockfile and confirm nothing moves:
+
+```bash
+BEFORE=$(shasum -a 256 pnpm-lock.yaml | cut -d' ' -f1)
+rm -rf node_modules apps/web/node_modules
+pnpm install --frozen-lockfile
+AFTER=$(shasum -a 256 pnpm-lock.yaml | cut -d' ' -f1)
+[ "$BEFORE" = "$AFTER" ] && echo "byte-identical" || echo "STILL MOVING - stop"
+```
+
+Expected: `byte-identical`. This is the state CI will see on every run.
+
+- [ ] **Step 5: Verify the workspace still builds both ways**
+
+```bash
+pnpm --filter lewis-web typecheck
+pnpm --filter lewis-web test
+pnpm --filter lewis-web build
+# The Vercel Root Directory = apps/web scenario, using Vite's defaults:
+cd apps/web && pnpm build && ls dist/index.html && cd ..
+```
+
+Expected: typecheck silent, `39 passed`, and both builds emit
+`apps/web/dist/index.html`. The second one matters because Task 11 relies on
+plain `pnpm build` working from `apps/web`.
+
+- [ ] **Step 6: Commit both files together**
+
+They must land in one commit — a root manifest without the lockfile entry
+leaves every developer's `pnpm install` dirtying the working tree.
+
+```bash
+git add package.json pnpm-lock.yaml
+git commit -m "chore: add root package.json — the manifest a pnpm workspace needs"
+```
+
+---
+
+## Task 3: `web` job
 
 **Files:**
 - Modify: `.github/workflows/ci.yml`
 
 **Interfaces:**
-- Consumes: the `CI` workflow from Task 1.
+- Consumes: the `CI` workflow from Task 1; the root `package.json` from Task 2.
 - Produces: a job id `web`.
 
-`pnpm/action-setup` is used with an explicit `version` rather than bare
-`corepack enable`, because there is no root `package.json` and therefore no
-`packageManager` field for corepack to read — it would fall back to whatever
-version it happens to bundle, which is exactly the kind of unpinned resolution
-this spec exists to eliminate. `11.20.0` is the version in local use;
-`pnpm-lock.yaml` is `lockfileVersion: '9.0'`.
+`corepack enable` is sufficient — and correct — because Task 2's root
+`package.json` carries `"packageManager": "pnpm@11.20.0"`. Corepack resolves
+the version from the manifest, so **the workflow must not restate it**.
+Pinning the version here as well would reintroduce exactly the
+duplicated-resolution problem this whole change eliminates: two places to
+update, silently diverging.
 
-`actions/setup-node` must come **after** `pnpm/action-setup` so that
-`cache: pnpm` can find the pnpm binary. It caches the pnpm store keyed on
-`pnpm-lock.yaml`.
+`actions/setup-node` runs **before** `corepack enable`, so the shims are
+installed against the Node version the job actually uses. That rules out
+`setup-node`'s built-in `cache: pnpm` (it shells out to `pnpm store path`
+before pnpm exists), so the store is cached explicitly instead — still keyed on
+`pnpm-lock.yaml`, as the spec requires.
 
 Running `build` matters and is not redundant with `typecheck`: `build` is
 `tsc -b && vite build`, which catches project-reference and bundler failures
@@ -237,23 +374,30 @@ Add to the end of `.github/workflows/ci.yml`, at the same indentation as `api:`:
 ```yaml
   web:
     runs-on: ubuntu-latest
+    env:
+      # Corepack otherwise prompts before downloading pnpm, which hangs CI.
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     steps:
       - uses: actions/checkout@v4
 
-      # No root package.json means no `packageManager` field, so corepack has
-      # nothing to pin against — the version is stated here instead.
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.20.0
-
-      # Must follow pnpm/action-setup: `cache: pnpm` needs the pnpm binary.
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
 
-      # From the repo root, not apps/web: pnpm-lock.yaml is a workspace
-      # lockfile whose only importer is apps/web.
+      # Resolves pnpm from the root package.json's `packageManager` field.
+      # Deliberately does NOT restate the version — one source of truth.
+      - run: corepack enable
+
+      - name: Locate the pnpm store
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: ${{ runner.os }}-pnpm-store-
+
+      # From the repo root: pnpm-lock.yaml is a workspace lockfile.
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter lewis-web typecheck
       - run: pnpm --filter lewis-web test
@@ -274,16 +418,28 @@ Expected: `['api', 'web']`
 From the repo root:
 
 ```bash
+corepack enable
 pnpm install --frozen-lockfile
 pnpm --filter lewis-web typecheck
 pnpm --filter lewis-web test
 pnpm --filter lewis-web build
+git status --porcelain pnpm-lock.yaml
 ```
 
 Expected: install reports `Lockfile is up to date`, typecheck is silent,
-`Tests  39 passed (39)`, and the build writes `apps/web/dist`.
+`Tests  39 passed (39)`, the build writes `apps/web/dist`, and the final
+`git status` prints **nothing** — Task 2 already absorbed the only lockfile
+change there is to make.
 
-- [ ] **Step 4: Commit**
+- [ ] **Step 4: If `corepack enable` fails on the runner, fall back — but note why**
+
+Corepack ships with Node and `actions/setup-node` installs it, so this should
+just work. If a runner image ever ships without it, the fallback is
+`- uses: pnpm/action-setup@v4` with **no `version:` input** — that action also
+reads `packageManager` from the root manifest, keeping one source of truth.
+Adding an explicit `version:` is the thing to avoid.
+
+- [ ] **Step 5: Commit**
 
 ```bash
 git add .github/workflows/ci.yml
@@ -292,23 +448,23 @@ git commit -m "ci: add web job (pnpm from repo root, typecheck, test, build)"
 
 ---
 
-## Task 3: `docker` job
+## Task 4: `docker` job
 
 **Files:**
 - Modify: `.github/workflows/ci.yml`
 
 **Interfaces:**
-- Consumes: the `CI` workflow from Tasks 1–2.
+- Consumes: the `CI` workflow from Tasks 1–3.
 - Produces: a job id `docker`.
 
 The build context is `apps/api`, matching the **Root Directory** Railway will
-be configured with in Task 9. This job is what makes the lockfile bugs in the
-spec's Problem 3 impossible to reintroduce: once Task 7 copies `uv.lock` by
+be configured with in Task 10. This job is what makes the lockfile bugs in the
+spec's Problem 3 impossible to reintroduce: once Task 8 copies `uv.lock` by
 name instead of by glob, a missing or stale lockfile fails this build, and this
 build runs on every PR.
 
 The job passes against today's `apps/api/Dockerfile` (verified), so it can land
-now; Task 7 changes what it is actually proving.
+now; Task 8 changes what it is actually proving.
 
 - [ ] **Step 1: Append the job**
 
@@ -339,7 +495,7 @@ docker build -t lewis-api:ci apps/api
 ```
 
 Expected: the build completes. It takes a few minutes today, because the
-current Dockerfile resolves dependencies fresh — Task 7 fixes that.
+current Dockerfile resolves dependencies fresh — Task 8 fixes that.
 
 - [ ] **Step 4: Commit**
 
@@ -350,12 +506,12 @@ git commit -m "ci: add docker job building apps/api with Railway's build context
 
 ---
 
-## Task 4: Land CI and make it gate `main` [MANUAL — GitHub settings]
+## Task 5: Land CI and make it gate `main` [MANUAL — GitHub settings]
 
 **Files:** none (repository settings only).
 
 **Interfaces:**
-- Consumes: jobs `api`, `web`, `docker` from Tasks 1–3.
+- Consumes: jobs `api`, `web`, `docker` from Tasks 1–4.
 - Produces: a protected `main` that requires all three checks. Every later task
   in this plan assumes CI runs on its PR.
 
@@ -407,7 +563,7 @@ remaining phases are themselves gated.
 
 All pure code. No dependency on the domain or on either platform.
 
-## Task 5: Settings — CORS origins, async driver, and reconciled `MAX_RESULTS`
+## Task 6: Settings — CORS origins, async driver, and reconciled `MAX_RESULTS`
 
 **Files:**
 - Modify: `apps/api/lewis_api/config.py`
@@ -417,7 +573,7 @@ All pure code. No dependency on the domain or on either platform.
 **Interfaces:**
 - Consumes: nothing.
 - Produces: `Settings.cors_origins: list[str]` (empty by default) and a
-  `database_url` that always carries the `+asyncpg` driver. Task 6 reads
+  `database_url` that always carries the `+asyncpg` driver. Task 7 reads
   `get_settings().cors_origins`.
 
 Three things travel together here because they are all one file's contract with
@@ -638,7 +794,7 @@ Note for the developer running this: your own gitignored `.env` still says
 
 ---
 
-## Task 6: Cross-origin API — CORS middleware, host-only cookie, no static mount
+## Task 7: Cross-origin API — CORS middleware, host-only cookie, no static mount
 
 **Files:**
 - Modify: `apps/api/lewis_api/main.py`
@@ -647,7 +803,7 @@ Note for the developer running this: your own gitignored `.env` still says
 - Delete: `apps/api/tests/test_spa.py`
 
 **Interfaces:**
-- Consumes: `get_settings().cors_origins` (Task 5).
+- Consumes: `get_settings().cors_origins` (Task 6).
 - Produces: `lewis_api.main.create_app() -> FastAPI` and the module-level
   `app = create_app()`. `lifespan` keeps its current name and signature —
   `tests/test_main.py` imports both `app` and `lifespan`.
@@ -658,7 +814,7 @@ FastAPI app's middleware stack is fixed once built, so a test cannot vary
 that makes the allowlist testable at all.
 
 The static mount and SPA catch-all go away: Vercel serves the SPA now, and
-`vercel.json` (Task 8) takes over the fallback rewrite. `test_spa.py` goes with
+`vercel.json` (Task 9) takes over the fallback rewrite. `test_spa.py` goes with
 them — with no mount, its only assertion duplicates `test_health.py`. Per
 CLAUDE.md, remove upstream rather than keep an exception around.
 
@@ -862,7 +1018,7 @@ did not change how `lifespan` is registered.
 uv run pytest -q
 ```
 
-Expected: `230 passed` (227 from Task 5, minus 1 deleted `test_spa`, plus 3
+Expected: `230 passed` (227 from Task 6, minus 1 deleted `test_spa`, plus 3
 CORS tests, plus 1 cookie test).
 
 - [ ] **Step 7: Format, lint, commit**
@@ -878,7 +1034,7 @@ git commit -m "feat: CORS middleware behind an explicit allowlist; drop the SPA 
 
 ---
 
-## Task 7: One Dockerfile, reproducible, honoring `$PORT`
+## Task 8: One Dockerfile, reproducible, honoring `$PORT`
 
 **Files:**
 - Modify: `apps/api/Dockerfile`
@@ -889,14 +1045,14 @@ git commit -m "feat: CORS middleware behind an explicit allowlist; drop the SPA 
 **Interfaces:**
 - Consumes: nothing from earlier tasks.
 - Produces: an image that serves on `$PORT` (default `8000`) and answers
-  `GET /api/health` with `{"status": "ok"}`. Task 9 configures Railway to build
+  `GET /api/health` with `{"status": "ok"}`. Task 10 configures Railway to build
   it with Root Directory `apps/api`.
 
 Four fixes, each load-bearing:
 
 - **Copy `uv.lock` by name.** A glob silently tolerates its absence — which is
   exactly how the root Dockerfile's missing pnpm lockfile went unnoticed. With
-  an explicit `COPY`, a missing lockfile fails the build, and the Task 3
+  an explicit `COPY`, a missing lockfile fails the build, and the Task 4
   `docker` job runs that build on every PR.
 - **Split the dependency layer from the project layer.**
   `uv sync --no-install-project` before `COPY . .` is both the correct
@@ -993,7 +1149,7 @@ docker rm -f lewis-port-check
 Expected: `{"status": "ok"}`, and the logs show
 `Uvicorn running on http://0.0.0.0:9222`.
 
-This step is the one that catches the `config.py` `_ROOT_ENV` crash if Task 5
+This step is the one that catches the `config.py` `_ROOT_ENV` crash if Task 6
 was skipped or reverted — without it the container exits immediately with
 `IndexError: 3` from `pathlib`.
 
@@ -1043,7 +1199,7 @@ Expected: `230 passed`, ruff and black clean.
 
 Pure code. Independent of Phase 2 — these can run in parallel.
 
-## Task 8: SPA learns its API origin from `VITE_API_URL`
+## Task 9: SPA learns its API origin from `VITE_API_URL`
 
 **Files:**
 - Modify: `apps/web/src/api.ts:1`
@@ -1051,7 +1207,7 @@ Pure code. Independent of Phase 2 — these can run in parallel.
 - Modify: `apps/web/src/api.test.ts`
 - Modify: `apps/web/src/lib/sse.test.ts`
 - Create: `apps/web/src/vite-env.d.ts`
-- Create: `vercel.json` (repo root)
+- Create: `apps/web/vercel.json`
 
 **Interfaces:**
 - Consumes: nothing.
@@ -1182,7 +1338,7 @@ and replace `const res = await fetch("/api/chat", {` with:
 
 - [ ] **Step 6: Add the Vercel SPA rewrite**
 
-Create `vercel.json` at the **repo root** (not in `apps/web`) with exactly:
+Create `apps/web/vercel.json` with exactly:
 
 ```json
 {
@@ -1190,9 +1346,19 @@ Create `vercel.json` at the **repo root** (not in `apps/web`) with exactly:
 }
 ```
 
+**It goes in `apps/web`, not the repo root.** Vercel reads `vercel.json` from
+the project's configured **Root Directory**, which Task 11 sets to `apps/web`.
+A `vercel.json` at the repo root would be silently ignored, and the symptom
+would be a deep link like `/saved` returning 404 while the home page works —
+easy to misread as a routing bug in the SPA.
+
+(If Task 11 has to take its documented fallback of Root Directory = repo root,
+this file moves to the repo root with it. That is the one code change the
+fallback implies.)
+
 Vercel matches the filesystem before applying rewrites, so real assets under
 `/assets/…` are still served directly and only unmatched paths fall through to
-`index.html`. This takes over the job the FastAPI catch-all did before Task 6
+`index.html`. This takes over the job the FastAPI catch-all did before Task 7
 removed it.
 
 - [ ] **Step 7: Run the tests, typecheck, and build**
@@ -1224,7 +1390,7 @@ Stop both when confirmed.
 
 ```bash
 git add apps/web/src/api.ts apps/web/src/lib/sse.ts apps/web/src/vite-env.d.ts \
-        apps/web/src/api.test.ts apps/web/src/lib/sse.test.ts vercel.json
+        apps/web/src/api.test.ts apps/web/src/lib/sse.test.ts apps/web/vercel.json
 git commit -m "feat: SPA resolves its API origin from VITE_API_URL; add Vercel SPA rewrite"
 ```
 
@@ -1238,8 +1404,8 @@ agent can prepare the values and run the verification `curl`s, but cannot click
 through either dashboard.
 
 **First-deploy ordering matters.** `CORS_ORIGINS` needs the Vercel domain and
-`VITE_API_URL` needs the Railway domain — a circular dependency. Task 9 and
-Task 10 provision both services on their platform-generated hostnames; Task 11
+`VITE_API_URL` needs the Railway domain — a circular dependency. Task 10 and
+Task 11 provision both services on their platform-generated hostnames; Task 12
 attaches the custom domains, sets the variables, and redeploys. Skipping
 straight to the final state lands in a broken intermediate that looks like a
 real bug.
@@ -1247,15 +1413,15 @@ real bug.
 Phases 2 and 3 must be merged to `main` before starting here, because both
 platforms deploy from `main`.
 
-## Task 9: Railway — Postgres, API service, migrations, spend limit [MANUAL]
+## Task 10: Railway — Postgres, API service, migrations, spend limit [MANUAL]
 
 **Files:** none. Railway dashboard only.
 
 **Interfaces:**
-- Consumes: `apps/api/Dockerfile` (Task 7), the `database_url` normalizer
-  (Task 5).
+- Consumes: `apps/api/Dockerfile` (Task 8), the `database_url` normalizer
+  (Task 6).
 - Produces: a Railway service hostname (`<something>.up.railway.app`) that
-  Task 10 does **not** need, but Task 11 uses as the CNAME target.
+  Task 11 does **not** need, but Task 12 uses as the CNAME target.
 
 - [ ] **Step 1: [VERIFY AGAINST DOCS] Confirm three platform details**
 
@@ -1282,22 +1448,59 @@ Set a project spend limit **before** the first deploy.
 
 - [ ] **Step 4: [MANUAL] Add the API service from GitHub, configured explicitly**
 
-Deploy from the `briceparrott1/Lewis` repo, watching `main`. Then override
-autodetect — it guesses wrong here. A service that auto-names itself
-`lewis-web` is the tell that Railway found `apps/web/package.json` and picked a
-Node builder.
+Deploy from the `briceparrott1/Lewis` repo, watching `main`. Railway still needs
+`apps/api` set explicitly — unlike Vercel, its guess does not become correct
+once the root manifest exists, because the API genuinely is not where a Node
+manifest lives. A service that auto-names itself `lewis` or `lewis-web` is the
+tell that it picked up a `package.json` and likely selected a Node builder.
 
 - **Root Directory:** `apps/api`
 - **Builder:** `Dockerfile`
 - **Dockerfile Path:** `Dockerfile`
 - **Health check path:** `/api/health`
+- **Replicas:** `1` — see Step 5
+- **Target port on the service/domain:** `8000` — see Step 6
 
 Root Directory does double duty: it sets the build context that
 `apps/api/Dockerfile` depends on (`COPY pyproject.toml uv.lock ./`,
 `COPY . .`), and it scopes rebuilds so frontend-only commits stop redeploying
 the API.
 
-- [ ] **Step 5: [MANUAL] Set the service variables**
+- [ ] **Step 5: [MANUAL] Pin replicas to exactly 1, and record why**
+
+`main.py` builds the LangGraph agent with `MemorySaver()` — an in-process,
+in-memory checkpointer. Conversation and clarify state therefore lives in the
+process, not in Postgres.
+
+- **More than one replica silently loses state.** A user's clarify state sits
+  on whichever instance served the first turn; a follow-up routed elsewhere
+  cannot see it. The symptom is intermittent context loss that reads like a
+  model failure, not an infrastructure one — which is what makes it worth
+  pinning deliberately rather than discovering later.
+- **Every deploy drops in-flight conversation state**, because the process
+  restarts.
+
+Neither blocks this deploy — Railway defaults to one replica and there are no
+users — but **the API is not horizontally scalable until `MemorySaver` is
+replaced with `AsyncPostgresSaver`.** `langgraph-checkpoint-postgres` is
+already a dependency, so that swap is a code change with tests rather than a
+new dependency. It is a follow-on spec and the real prerequisite for scaling
+out. Do not raise the replica count before it lands.
+
+- [ ] **Step 6: [MANUAL] Pin the port on both sides**
+
+Set `PORT=8000` as a service variable, **and** set the target port to `8000`
+on the service's networking/custom-domain settings.
+
+Railway decides its routing target separately from whatever the container
+listens on, so leaving the port to auto-detection creates an invisible coupling
+between two independently-configured values. When they disagree, the health
+check hits a dead port — indistinguishable in the logs from the application
+having crashed. Pinning both to `8000` also makes local `docker run` and
+production listen on the same port, via the Dockerfile's `${PORT:-8000}`
+fallback.
+
+- [ ] **Step 7: [MANUAL] Set the service variables**
 
 | Variable | Value |
 |---|---|
@@ -1305,21 +1508,27 @@ the API.
 | `JWT_SECRET` | **freshly generated** — `python3 -c "import secrets; print(secrets.token_urlsafe(48))"`. Never the local development value. |
 | `ANTHROPIC_API_KEY` | the production key |
 | `COOKIE_SECURE` | `true` |
+| `PORT` | `8000` — pinned, per Step 6 |
 | `MAX_RESULTS` | `7` |
 | `AGENT_MODEL` | `claude-haiku-4-5-20251001` |
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_HOST` | optional |
 
 `CORS_ORIGINS` is **deliberately left unset for now** — the Vercel domain does
-not exist yet. Task 11 sets it.
+not exist yet. Task 12 sets it.
 
 `Settings` uses `extra="ignore"`, so a typo here is silently discarded rather
 than raising at boot. Re-read each name before saving.
 
-- [ ] **Step 6: [MANUAL] Set the pre-deploy command**
+- [ ] **Step 8: [MANUAL] Set the pre-deploy command**
 
 ```
 uv run --no-sync alembic upgrade head
 ```
+
+No separate migration database URL is needed. `alembic/env.py` reads its URL
+from `get_settings().database_url` and drives it through
+`async_engine_from_config`, so migrations need the same `postgresql+asyncpg://`
+form the app does — **Task 6's normalizer covers both in one place.**
 
 Pre-deploy, **never** in the container entrypoint. In the entrypoint,
 migrations run on every instance boot: with more than one instance they race,
@@ -1334,7 +1543,7 @@ must be backward compatible with the currently-deployed code. Expand/contract:
 add a nullable column → deploy code that writes it → backfill → tighten the
 constraint in a later migration.
 
-- [ ] **Step 7: Deploy and verify the platform hostname answers**
+- [ ] **Step 9: Deploy and verify the platform hostname answers**
 
 Trigger a deploy and wait for the health check to pass. Then, substituting the
 generated hostname:
@@ -1346,47 +1555,74 @@ curl -s https://<service>.up.railway.app/api/health
 Expected: `{"status": "ok"}`
 
 If the container exits immediately, check the logs for `IndexError` from
-`pathlib` — that is the `config.py` `_ROOT_ENV` bug from Task 5 and means the
+`pathlib` — that is the `config.py` `_ROOT_ENV` bug from Task 6 and means the
 deployed commit predates it.
 
-- [ ] **Step 8: Record the hostname**
+- [ ] **Step 10: Record the hostname**
 
-Note the generated `*.up.railway.app` hostname. Task 11 needs it as the CNAME
+Note the generated `*.up.railway.app` hostname. Task 12 needs it as the CNAME
 target for `api.talkwithlewis.com`.
 
 ---
 
-## Task 10: Vercel — SPA from the repo root [MANUAL]
+## Task 11: Vercel — SPA rooted at `apps/web` [MANUAL]
 
 **Files:** none. Vercel dashboard only.
 
 **Interfaces:**
-- Consumes: `vercel.json` and the `VITE_API_URL` handling (Task 8).
+- Consumes: `apps/web/vercel.json` and the `VITE_API_URL` handling (Task 9);
+  the root `package.json` from Task 2.
 - Produces: a Vercel project deploying `main`.
+
+With Task 2's root manifest in place, **Vercel's autodetected guess of
+`apps/web` becomes the correct answer.** Vercel detects the pnpm workspace from
+`pnpm-workspace.yaml` plus the root manifest and installs from the workspace
+root while building from `apps/web`, so `pnpm build` and `dist` — Vite's
+defaults for that directory — need no overrides at all. Forcing the root
+directory to the repo root was the workaround for the missing manifest; adding
+the manifest was the upstream fix.
 
 - [ ] **Step 1: [VERIFY AGAINST DOCS] Confirm current Vercel pricing**
 
 Confirm the Hobby/Pro limits and pricing before connecting the project.
 
-- [ ] **Step 2: [MANUAL] Import the repo, configured explicitly**
+- [ ] **Step 2: [MANUAL] Import the repo**
 
-Import `briceparrott1/Lewis`. Autodetect guesses `apps/web`, which is **wrong**
-— pointing the root directory there would run `pnpm install` where there is no
-lockfile and break `--frozen-lockfile`.
+Import `briceparrott1/Lewis`.
 
-- **Root Directory:** the **repo root** (leave it empty / `./`)
-- **Framework Preset:** Vite (or Other)
+- **Root Directory:** `apps/web`
+- **Framework Preset:** Vite
+- **Build Command:** leave as the default (`pnpm build`)
+- **Output Directory:** leave as the default (`dist`)
+- **Install Command:** leave as the default
+
+Confirm in the first build log that the install step ran from the **workspace
+root** and reported `Lockfile is up to date` — that is the detection working. A
+log line showing an install inside `apps/web`, or any `--frozen-lockfile`
+failure about a missing lockfile, means detection failed; take the fallback in
+Step 3.
+
+- [ ] **Step 3: Fallback if workspace detection fails**
+
+Revert to the pre-manifest configuration. This is a **dashboard settings
+change, not a code change**, with one exception noted below:
+
+- **Root Directory:** repo root (empty / `./`)
 - **Install Command:** `pnpm install --frozen-lockfile`
 - **Build Command:** `pnpm --filter lewis-web build`
 - **Output Directory:** `apps/web/dist`
 
-- [ ] **Step 3: [MANUAL] Do not set `VITE_API_URL` yet**
+The exception: `vercel.json` is read from the Root Directory, so taking this
+fallback means **moving `apps/web/vercel.json` to the repo root** and
+committing that move. Nothing else changes.
 
-The Railway custom domain does not exist until Task 11. Leaving it unset now
+- [ ] **Step 4: [MANUAL] Do not set `VITE_API_URL` yet**
+
+The Railway custom domain does not exist until Task 12. Leaving it unset now
 means the first deploy's SPA calls relative `/api/...`, which 404s against
-Vercel — expected, and fixed in Task 11.
+Vercel — expected, and fixed in Task 12.
 
-- [ ] **Step 4: Deploy and verify the build and the SPA fallback**
+- [ ] **Step 5: Deploy and verify the build and the SPA fallback**
 
 Trigger a deploy, then against the generated `*.vercel.app` hostname:
 
@@ -1396,9 +1632,11 @@ curl -s -o /dev/null -w '%{http_code}\n' https://<project>.vercel.app/saved
 ```
 
 Expected: `200` for both. The second one is the `vercel.json` rewrite doing its
-job — a deep link into a client-side route must not 404.
+job — a deep link into a client-side route must not 404. A 404 here with a 200
+on `/` is the signature of `vercel.json` sitting somewhere Vercel is not
+reading it; re-check it is in the configured Root Directory.
 
-- [ ] **Step 5: Note the preview-deploy limitation**
+- [ ] **Step 6: Note the preview-deploy limitation**
 
 Vercel previews get `*.vercel.app` hostnames, which are cross-**site** from
 `talkwithlewis.com`. They will not receive the auth cookie, and CORS will
@@ -1409,13 +1647,13 @@ which makes previews same-site. Not in scope here.
 
 ---
 
-## Task 11: DNS, custom domains, and the variables that close the loop [MANUAL]
+## Task 12: DNS, custom domains, and the variables that close the loop [MANUAL]
 
 **Files:** none. Registrar DNS + both dashboards.
 
 **Interfaces:**
-- Consumes: the Railway hostname (Task 9 Step 8) and the Vercel project
-  (Task 10).
+- Consumes: the Railway hostname (Task 10 Step 8) and the Vercel project
+  (Task 11).
 - Produces: `https://talkwithlewis.com` and `https://api.talkwithlewis.com`,
   both on Let's Encrypt certificates, with CORS and `VITE_API_URL` pointing at
   each other.
@@ -1470,7 +1708,7 @@ VITE_API_URL=https://api.talkwithlewis.com
 ```
 
 Scope it to **Production only**. Note the value has **no** trailing `/api` —
-Task 8 appends that prefix in code.
+Task 9 appends that prefix in code.
 
 Vite inlines env vars at build time, so this requires a **new build**, not just
 a restart. Redeploy with the cache disabled if the value does not take effect.
@@ -1494,7 +1732,7 @@ build; redeploy with the cache disabled.
 
 ---
 
-## Task 12: End-to-end verification [MANUAL — browser required]
+## Task 13: End-to-end verification [MANUAL — browser required]
 
 **Files:** none.
 
@@ -1572,17 +1810,17 @@ are merely unused. Violate it once and instant rollback stops being instant.
 
 ---
 
-## Task 13: Documentation
+## Task 14: Documentation
 
 **Files:**
 - Modify: `README.md`
 - Modify: `status.md`
 
 **Interfaces:**
-- Consumes: the verified deployment from Task 12.
+- Consumes: the verified deployment from Task 13.
 - Produces: nothing downstream.
 
-Pure code — no external dependency, though it should land after Task 12 so it
+Pure code — no external dependency, though it should land after Task 13 so it
 describes what is actually true.
 
 - [ ] **Step 1: Add a Deployment section to `README.md`**
@@ -1596,8 +1834,14 @@ Two artifacts, one registrable domain:
 
 | | Platform | Hostname | Built from |
 |---|---|---|---|
-| SPA | Vercel | apex | repo root, `pnpm --filter lewis-web build` → `apps/web/dist` |
+| SPA | Vercel | apex | Root Directory `apps/web`, Vite defaults (`pnpm build` → `dist`) |
 | API | Railway | `api.` subdomain | `apps/api/Dockerfile`, Root Directory `apps/api` |
+
+This is a pnpm workspace: `pnpm-workspace.yaml` plus a root `package.json`
+whose `packageManager` field is the single source of truth for the pnpm
+version. CI resolves it with `corepack enable`, and Vercel uses it to install
+from the workspace root while building `apps/web`. Install always runs from the
+repo root — the lockfile is a workspace lockfile.
 
 Both hostnames share an eTLD+1, so requests between them are cross-origin but
 **same-site**: `SameSite=Lax` cookies keep working, there is no proxy hop in
@@ -1624,6 +1868,11 @@ cross-*site* and would break cookie auth in a browser-dependent way.
 - **Vercel previews are limited by design.** Preview hostnames are
   `*.vercel.app`, cross-*site* from the production domain, so they receive no
   auth cookie and fail CORS. Previews verify build and layout only.
+- **The API runs exactly one replica, deliberately.** The agent graph uses
+  `MemorySaver`, an in-process checkpointer, so conversation state lives in
+  the process. A second replica would silently lose a user's clarify state
+  between turns. Replacing it with `AsyncPostgresSaver` is the prerequisite
+  for scaling out, and is a follow-on spec.
 ```
 
 - [ ] **Step 2: Rewrite the deployment section of `status.md`**
@@ -1632,16 +1881,26 @@ Replace the "🔴 Known Gaps (Blockers) → 1. Deployment Blockers" section — 
 item in it is now closed — with a completed entry for this work, following the
 file's existing format:
 
-- What shipped: CI (three jobs), the CORS/host-only-cookie split, one
-  reproducible Dockerfile, `VITE_API_URL`, Railway + Vercel under
-  `talkwithlewis.com`.
+- What shipped: CI (three jobs), the root `package.json` that makes this a
+  proper pnpm workspace, the CORS/host-only-cookie split, one reproducible
+  Dockerfile, `VITE_API_URL`, Railway + Vercel under `talkwithlewis.com`.
 - Links to `docs/superpowers/specs/2026-08-10-deploy-and-cicd-design.md` and
   this plan.
-- Verification: the eight steps of Task 12, with results.
-- Two things worth not re-litigating, both discovered during implementation and
-  not in the spec: the `config.py` `_ROOT_ENV` `IndexError` that made the
-  container unbootable, and the `apps/api/.dockerignore` without which the
-  host's macOS `.venv` clobbers the image's Linux one (795 MB → 482 MB).
+- Verification: the eight steps of Task 13, with results.
+- Four things worth not re-litigating:
+  - The root `package.json` is the upstream fix for three symptoms at once
+    (Vercel and Railway mis-autodetecting `apps/web`, and CI having no
+    declarative pnpm version). It adds a `.: {}` importer to `pnpm-lock.yaml`;
+    that is expected and must stay committed.
+  - `config.py`'s `_ROOT_ENV` used `parents[3]`, which raised `IndexError` in
+    the container and made the API unbootable. Not in the spec; found by
+    running the image.
+  - `apps/api/.dockerignore`, without which the host's macOS `.venv` clobbers
+    the image's Linux one (795 MB → 482 MB). Also not in the spec.
+  - **Replicas are pinned to 1** because the agent graph uses `MemorySaver`.
+    Do not raise it before `AsyncPostgresSaver` lands.
+- **Add a follow-on entry** for the `MemorySaver` → `AsyncPostgresSaver` swap,
+  naming it the prerequisite for horizontal scale.
 - Carry forward the still-open follow-ups already listed in `status.md` (the
   `conftest.py` shared-database race, `seniority.filter_by_seniority` dead
   code, unrendered match scores, the untagged remainder of the corpus).
@@ -1662,11 +1921,16 @@ inferred. Do not re-derive; do verify anything you intend to contradict.
 
 | Claim | How it was verified |
 |---|---|
-| `pnpm install --frozen-lockfile` works from the repo root and only from there | Fresh clone, `pnpm install --frozen-lockfile` → "Lockfile is up to date", 201 packages |
+| `pnpm install --frozen-lockfile` works from the repo root | Fresh clone, `pnpm install --frozen-lockfile` → "Lockfile is up to date", 201 packages |
 | `pnpm --filter lewis-web typecheck / test / build` all work from the root | Run in that clone: typecheck silent, `39 passed`, build wrote `dist/` |
+| Adding the root `package.json` perturbs the lockfile by **exactly 2 lines** | Fresh clone + root manifest → `git diff --stat` = `1 file changed, 2 insertions(+)`; the diff is `.: {}` under `importers:` |
+| Once both are committed, the lockfile is **stable** | Clean `rm -rf node_modules` + `pnpm install --frozen-lockfile` → SHA-256 byte-identical |
+| `--frozen-lockfile` does **not** fail on the un-updated lockfile, it rewrites it | Original lockfile + root manifest → exit 0, but the file gained the same 2 lines. This is why Task 2 commits them together |
+| `corepack` genuinely resolves from `packageManager`, not the global install | A throwaway manifest asking for `pnpm@10.15.0` made `corepack pnpm --version` report `10.15.0`; the repo clone reports `11.20.0` |
+| Plain `pnpm build` works from `apps/web` (the Vercel Root Directory case) | Run in `apps/web` with the root manifest present → emitted `dist/index.html` |
 | Baseline backend suite | `uv run pytest -q` → `221 passed` |
 | `uv sync --locked` succeeds today | Run in `apps/api` |
-| Today's `apps/api/Dockerfile` builds green | `docker build apps/api` succeeds, so the Task 3 `docker` job can land before Task 7 |
+| Today's `apps/api/Dockerfile` builds green | `docker build apps/api` succeeds, so the Task 4 `docker` job can land before Task 8 |
 | `NoDecode` is **required** for a comma-separated `CORS_ORIGINS` | Plain `list[str]` + `mode="before"` validator raises `SettingsError` from `EnvSettingsSource`; with `NoDecode` it parses |
 | Disallowed CORS preflight → `400`, no `access-control-allow-origin` | Starlette 1.4.1 / FastAPI 0.141.1, exercised over `ASGITransport` |
 | `config.py`'s `parents[3]` crashes in the container | `IndexError: 3` from `pathlib`, uvicorn never starts |
@@ -1684,11 +1948,26 @@ work:
    gives both `BASE = import.meta.env.VITE_API_URL ?? "/api"` and
    `VITE_API_URL=https://api.talkwithlewis.com`. Together those produce
    `https://api.talkwithlewis.com/auth/me`, which 404s — every route is under
-   `/api`. Task 8 keeps the spec's variable value and appends the prefix.
-2. **`pnpm/action-setup@v4` with a pinned version, not bare `corepack enable`.**
-   With no root `package.json` there is no `packageManager` field, so corepack
-   would resolve whatever version it bundles — unpinned resolution, which is
-   the class of bug this spec exists to eliminate.
+   `/api`. Task 9 keeps the spec's variable value and appends the prefix.
+2. **`vercel.json` lives in `apps/web`, not the repo root.** The spec says only
+   "a `vercel.json` supplies the SPA fallback rewrite" without naming a
+   location, and it now sets Vercel's Root Directory to `apps/web`. Vercel
+   reads `vercel.json` from the Root Directory, so the repo root would be
+   silently ignored — a deep link 404 that reads like an SPA routing bug.
+   Task 9 puts it in `apps/web`; Task 11's fallback moves it back.
 3. **Two fixes the spec does not mention, both required for the container to
-   boot at all:** the `config.py` `_ROOT_ENV` `IndexError` (Task 5) and
-   `apps/api/.dockerignore` (Task 7). Both are additions, not contradictions.
+   boot at all:** the `config.py` `_ROOT_ENV` `IndexError` (Task 6) and
+   `apps/api/.dockerignore` (Task 8). Both are additions, not contradictions.
+
+**Superseded by spec revision `fee944f`:** an earlier draft of this plan pinned
+`pnpm/action-setup@v4` at `11.20.0` in the workflow, because there was no root
+`package.json` for corepack to read. Adding the root manifest (Task 2) is the
+upstream fix, so Task 3 now uses plain `corepack enable` and deliberately does
+**not** restate the version.
+
+**One thing to watch, verified as a real behavior:** `pnpm install
+--frozen-lockfile` does *not* fail when the root manifest is present but the
+lockfile lacks the `.: {}` importer — it exits 0 and rewrites the file anyway.
+So a PR that adds `package.json` without `pnpm-lock.yaml` will pass CI while
+leaving every developer with a dirty working tree after any install. Task 2
+commits both together for exactly this reason.
