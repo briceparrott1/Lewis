@@ -39,8 +39,6 @@ systems seams it creates, with that tradeoff understood and accepted.
 
 - Replacing `MemorySaver` with `AsyncPostgresSaver`. Required before the API can run
   more than one instance — see the constraint under Architecture.
-(Making CI exercise Alembic was briefly listed here; it was pulled into scope — see the
-migration-drift gate under CI.)
 - The corpus maintenance worker (find new jobs, retire stale ones)
 - Splitting `identity` and `corpus` into separate Postgres schemas
 - Moving JWT signing from HS256 to RS256/EdDSA
