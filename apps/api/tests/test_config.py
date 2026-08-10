@@ -1,0 +1,51 @@
+from pathlib import Path
+
+from lewis_api.config import Settings, get_settings
+
+_ENV_EXAMPLE = Path(__file__).resolve().parents[3] / ".env.example"
+
+
+def test_bare_postgres_scheme_gains_the_asyncpg_driver():
+    settings = Settings(database_url="postgresql://u:p@host:5432/lewis")
+    assert settings.database_url == "postgresql+asyncpg://u:p@host:5432/lewis"
+
+
+def test_an_already_prefixed_url_is_left_alone():
+    url = "postgresql+asyncpg://u:p@host:5432/lewis"
+    assert Settings(database_url=url).database_url == url
+
+
+def test_cors_origins_default_to_empty_for_local_development():
+    # Read the class default, not an instance: an instance would pick up the
+    # developer's own .env and make this test machine-dependent.
+    assert Settings.model_fields["cors_origins"].default == []
+
+
+def test_cors_origins_parse_from_a_comma_separated_env_value(monkeypatch):
+    monkeypatch.setenv("CORS_ORIGINS", "https://a.example.com, https://b.example.com")
+    get_settings.cache_clear()
+    try:
+        assert get_settings().cors_origins == [
+            "https://a.example.com",
+            "https://b.example.com",
+        ]
+    finally:
+        get_settings.cache_clear()
+
+
+def test_env_example_agrees_with_the_code_default_for_max_results():
+    """`.env.example` doubles as the deployment checklist — Railway and Vercel
+    prefill their variable editors from it — so a silent disagreement here
+    means local and production behave differently."""
+    line = next(
+        line
+        for line in _ENV_EXAMPLE.read_text().splitlines()
+        if line.startswith("MAX_RESULTS=")
+    )
+    assert int(line.split("=", 1)[1]) == Settings.model_fields["max_results"].default
+
+
+def test_env_example_does_not_advertise_test_only_variables():
+    """TEST_DATABASE_URL belongs to the test harness, not to an app env
+    template that a deploy platform will import verbatim."""
+    assert "TEST_DATABASE_URL" not in _ENV_EXAMPLE.read_text()

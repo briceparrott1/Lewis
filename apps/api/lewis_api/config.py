@@ -1,9 +1,16 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-_ROOT_ENV = Path(__file__).resolve().parents[3] / ".env"
+# The repo-root `.env`, for local development. In the container the source
+# lives at `/app`, which has no fourth ancestor — so resolve defensively rather
+# than crashing on import. pydantic-settings accepts `env_file=None`, and
+# deployments supply real environment variables anyway.
+_PARENTS = Path(__file__).resolve().parents
+_ROOT_ENV = _PARENTS[3] / ".env" if len(_PARENTS) > 3 else None
 
 
 class Settings(BaseSettings):
@@ -16,11 +23,34 @@ class Settings(BaseSettings):
     jwt_expire_days: int = 7
     max_results: int = 7
     cookie_secure: bool = False
+    # Empty is correct locally: the Vite proxy keeps the dev loop same-origin,
+    # so no CORS is involved and nothing needs configuring.
+    cors_origins: Annotated[list[str], NoDecode] = []
     anthropic_api_key: str = ""
     agent_model: str = "claude-haiku-4-5-20251001"
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
     langfuse_host: str = "https://cloud.langfuse.com"
+
+    @field_validator("database_url")
+    @classmethod
+    def _require_async_driver(cls, value: str) -> str:
+        """Railway hands out a bare `postgresql://`; the async stack needs asyncpg."""
+        if value.startswith("postgresql://"):
+            return value.replace("postgresql://", "postgresql+asyncpg://", 1)
+        return value
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _split_origins(cls, value: object) -> object:
+        """Accept `CORS_ORIGINS=https://a.com,https://b.com`.
+
+        `NoDecode` on the field is what makes this reachable — otherwise
+        pydantic-settings tries to JSON-parse the env value first and raises.
+        """
+        if isinstance(value, str):
+            return [origin.strip() for origin in value.split(",") if origin.strip()]
+        return value
 
 
 @lru_cache
