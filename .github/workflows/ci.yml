@@ -7,6 +7,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 # A newer push to the same PR makes the in-flight run obsolete. Runs on `main`
 # are the historical record, so those are never cancelled.
 concurrency:
@@ -16,6 +19,7 @@ concurrency:
 jobs:
   api:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: apps/api
@@ -54,6 +58,7 @@ jobs:
 
   web:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       # Corepack otherwise prompts before downloading pnpm, which hangs CI.
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
@@ -86,6 +91,7 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       # Context is apps/api, matching the Root Directory Railway builds from.
