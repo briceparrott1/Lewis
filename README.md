@@ -149,12 +149,15 @@ pnpm install
 pnpm dev        # http://localhost:5173, proxies /api → http://localhost:8000
 pnpm test       # Vitest, 39 tests
 pnpm typecheck  # tsc --noEmit
-pnpm build      # outputs dist/ (served by FastAPI in prod)
+pnpm build      # outputs dist/ (deployed by Vercel in prod)
 ```
 
-In production the built `apps/web/dist` is served by FastAPI (single origin), so the
-whole app runs from one service. The root `Dockerfile` builds the web app and copies
-it into the API image.
+In production the SPA and the API are deployed separately: Vercel serves the
+built `apps/web/dist` as static files, and Railway runs the API image built
+from [`apps/api/Dockerfile`](apps/api/Dockerfile). Both live under one
+registrable domain, so they are cross-origin but same-site and the session
+cookie keeps working. Local development is unchanged — the Vite proxy makes
+the dev loop same-origin.
 
 ## Project status
 

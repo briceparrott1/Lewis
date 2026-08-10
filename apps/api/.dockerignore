@@ -1,0 +1,9 @@
+# apps/api/.dockerignore
+# The host virtualenv is macOS-native and would clobber the Linux one built in
+# the dependency layer. Everything here is a local build artifact.
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
