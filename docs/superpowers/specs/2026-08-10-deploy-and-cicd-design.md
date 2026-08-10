@@ -39,16 +39,8 @@ systems seams it creates, with that tradeoff understood and accepted.
 
 - Replacing `MemorySaver` with `AsyncPostgresSaver`. Required before the API can run
   more than one instance — see the constraint under Architecture.
-- **Making CI exercise Alembic.** Found by the Phase 1 whole-branch review. The suite
-  builds its schema with `Base.metadata.create_all`
-  ([`conftest.py`](../../../apps/api/tests/conftest.py)), no test references Alembic, and
-  [`pyproject.toml`](../../../apps/api/pyproject.toml) excludes `alembic/versions` from
-  both ruff and black. So migrations are never run, linted, or compared against the
-  models. Add a column and forget the migration and every check passes green, while
-  Railway's pre-deploy `alembic upgrade head` succeeds as a no-op against a production
-  database that lacks the column. This is the one place CI's green signal is actively
-  misleading about deployability. Fix by running `alembic upgrade head` against the CI
-  service container, or asserting that autogenerate produces an empty diff.
+(Making CI exercise Alembic was briefly listed here; it was pulled into scope — see the
+migration-drift gate under CI.)
 - The corpus maintenance worker (find new jobs, retire stale ones)
 - Splitting `identity` and `corpus` into separate Postgres schemas
 - Moving JWT signing from HS256 to RS256/EdDSA
@@ -145,6 +137,27 @@ carries `"packageManager": "pnpm@11.20.0"`. Corepack resolves the version from t
 manifest, so the workflow does not restate it. Pinning the version in the workflow instead
 would reintroduce exactly the unpinned/duplicated-resolution problem this spec exists to
 eliminate.
+
+**The migration-drift gate, in the `api` job.** After the tests, run
+`alembic upgrade head` and then `alembic check` against the same service container.
+
+Without this, CI's green signal is actively misleading about deployability. The suite
+builds its schema from the models via `Base.metadata.create_all`
+([`conftest.py`](../../../apps/api/tests/conftest.py)), no test references Alembic, and
+[`pyproject.toml`](../../../apps/api/pyproject.toml) excludes `alembic/versions` from both
+ruff and black — so migrations are never run, linted, or compared to the models. Add a
+column, forget the migration, and all three jobs pass: the tests get their schema from the
+models, so they cannot notice. Railway's pre-deploy `alembic upgrade head` then succeeds
+as a **no-op** against a production database missing the column, and every query touching
+it 500s.
+
+`upgrade head` proves the migrations actually run; `alembic check` proves they still
+describe the models, exiting non-zero when autogenerate would produce operations. Both are
+needed — the first catches a broken migration, the second catches a missing one.
+
+The default `database_url` targets the `lewis` database, which is the service container's
+`POSTGRES_DB`, while the suite uses `lewis_test`. Separate databases on the same server, so
+no env override is needed and the migration run cannot disturb the tests.
 
 **Job `docker`** — `docker build apps/api` without pushing, matching the build context
 Railway uses. This is what makes the two lockfile bugs in Problem 3 impossible to
