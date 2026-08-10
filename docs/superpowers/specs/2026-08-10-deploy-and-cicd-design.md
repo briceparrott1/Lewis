@@ -1,0 +1,306 @@
+# Deploy & CI/CD — Design
+
+**Date:** 2026-08-10
+**Status:** Approved, ready for planning
+
+Splits Lewis into two independently deployed artifacts — a static SPA on Vercel and
+a containerized API on Railway — under one registrable domain, and adds the CI that
+currently does not exist.
+
+---
+
+## Problem
+
+1. **There is no CI.** `.github/workflows/` does not exist. The 221 backend tests, 39
+   frontend tests, `ruff`, `black`, and `tsc` run only when someone remembers to run
+   them locally. Nothing prevents a red commit from reaching `main`.
+2. **There is no deploy.** The app has never run anywhere but localhost.
+3. **The single-container build is quietly broken.** The root
+   [`Dockerfile`](../../../Dockerfile) copies `apps/web/pnpm-lock.yaml*`, which matches
+   nothing — the lockfile is a workspace lockfile at the repo root with `apps/web` as
+   its only importer. `pnpm install --frozen-lockfile` therefore fails over to an
+   unpinned `pnpm install`, so image builds are not reproducible.
+
+## Goal
+
+Get Lewis deployed, with tests gating what reaches production, and with the service
+boundaries that make later scale work possible: independent deploy cadence, a
+horizontally scalable API, and a place to put corpus workers.
+
+The split is chosen deliberately over the simpler single-container deploy. At current
+scale a single container is less work; the split is being taken on for the distributed
+systems seams it creates, with that tradeoff understood and accepted.
+
+## Non-goals (deferred to follow-on specs)
+
+- The corpus maintenance worker (find new jobs, retire stale ones)
+- Splitting `identity` and `corpus` into separate Postgres schemas
+- Moving JWT signing from HS256 to RS256/EdDSA
+- Third-party auth. Explicitly rejected for now — see Decisions.
+- A staging environment
+
+---
+
+## Architecture
+
+```
+                    browser
+                   /        \
+          html, js/          \ fetch + sse, cookies
+                 /            \
+        lewis.app          api.lewis.app
+     (vercel, static)    (railway, fastapi × n)
+                              /        \
+                         sql /          \ llm calls
+                            /            \
+                     postgres          anthropic api
+                (railway, same region)   (external)
+```
+
+Two origins, **one registrable domain**. This is load-bearing: `lewis.app` and
+`api.lewis.app` share an eTLD+1, so requests between them are cross-origin but
+**same-site**. Consequences:
+
+- `SameSite=Lax` cookies keep working. No `SameSite=None`, no third-party cookie
+  blocking, no Safari/Chrome divergence.
+- No proxy hop in front of `/api/chat`, so SSE streams directly to the browser.
+- CORS is required (cross-origin), but as a static allowlist rather than a workaround.
+
+Deploying to `*.vercel.app` + `*.up.railway.app` would be genuinely cross-site — both
+are on the Public Suffix List — and would break cookie auth in a browser-dependent way.
+**A custom domain is a prerequisite, not a polish step.**
+
+> **`lewis.app` is a placeholder.** The domain has not been purchased yet. Every
+> occurrence in this document — `lewis.app`, `api.lewis.app`, `.lewis.app` — stands for
+> whatever domain is actually registered, and the implementation must not hardcode this
+> one. Registering the domain is task zero; nothing else in the CD half can be verified
+> without it.
+
+### Domain criteria
+
+- Any normal registrable domain; nothing on the Public Suffix List.
+- Registrar with free DNS management supporting `CNAME`, `A`/`AAAA`, `CAA`.
+- Wildcard DNS support, for per-PR preview subdomains later.
+- Avoid `.dev` / `.app` if the hostname will ever need plain HTTP — both are
+  HSTS-preloaded. Not a problem when developing on `localhost`, but it is a one-way door.
+
+---
+
+## CI
+
+One workflow, `.github/workflows/ci.yml`, on pull requests to `main` and pushes to
+`main`. Three parallel jobs; `concurrency` cancels superseded runs on the same PR.
+
+**Job `api`** — `postgres:16` service container with a health check, credentialed
+`lewis` / `lewis_local_dev` / `lewis`. These match the fallback in
+[`conftest.py:17`](../../../apps/api/tests/conftest.py) exactly, so the suite needs no
+`TEST_DATABASE_URL` override and CI stays honest about matching local dev. The
+`_ensure_test_db` fixture creates `lewis_test` itself; `POSTGRES_USER` is a superuser
+and has the rights to do so.
+
+Steps: install `uv` → `uv sync` (locked via `uv.lock`) → `ruff check .` →
+`black --check .` → `pytest`.
+
+No `.env` exists in CI. `pydantic-settings` tolerates a missing `env_file`, and every
+default in [`config.py`](../../../apps/api/lewis_api/config.py) is either correct for CI
+or unused by the suite. No Anthropic key is needed — `AnthropicLLM` is always
+constructed with a fake client in tests.
+
+**Job `web`** — `corepack enable` → `pnpm install --frozen-lockfile` **from the repo
+root** → `pnpm --filter lewis-web typecheck` → `test` → `build`. Install must run at the
+root because the lockfile is a workspace lockfile. Running `build` matters: `tsc -b` and
+`vite build` catch failures `tsc --noEmit` does not.
+
+**Job `docker`** — builds the API image without pushing, so Dockerfile rot surfaces at
+PR time rather than at deploy time.
+
+Caching on the `uv` cache and pnpm store, keyed on the respective lockfiles.
+
+---
+
+## CD
+
+**Orchestration: platform-native deploys gated by branch protection.** Actions runs CI
+on PRs. `main` is protected: CI required, no direct pushes. Railway and Vercel each
+watch `main` and deploy themselves. No deploy credentials are stored in GitHub.
+
+The two deploys land seconds apart in nondeterministic order. This is accepted rather
+than worked around, because the only robust response is to make API changes
+**additive-only** — never remove or rename a field in the same release that stops using
+it. Sequencing deploys would paper over skew right up until a rollback reverses the
+order.
+
+**Railway, API service.** Dockerfile build from the repo, auto-deploy on push to `main`.
+Health check `/api/health`. Custom domain `api.lewis.app`. Postgres as a database
+service in the **same project and region**, reached over the private network so queries
+do not incur egress.
+
+**Migrations run as Railway's pre-deploy command**, `alembic upgrade head` — not in the
+container entrypoint:
+
+- In the entrypoint, migrations run on every instance boot. With more than one instance
+  they race, boot couples to migration time, and a bad migration crash-loops every
+  instance at once.
+- As a pre-deploy step they run exactly once, and failure aborts the deploy while the
+  old version keeps serving. A broken migration becomes a failed deploy, not an outage.
+
+Because pre-deploy migrations run **while the old code still serves traffic**, every
+migration must be backward compatible with the currently-deployed code. Expand/contract:
+add a nullable column → deploy code that writes it → backfill → tighten the constraint in
+a later migration.
+
+**Vercel, SPA.** Root directory stays at the **repo root** — pointing it at `apps/web`
+would run `pnpm install` where there is no lockfile and break `--frozen-lockfile`. Build
+command `pnpm --filter lewis-web build`, output directory `apps/web/dist`. A
+`vercel.json` supplies the SPA fallback rewrite, taking over the job
+[`main.py:51-53`](../../../apps/api/lewis_api/main.py) does today.
+
+**DNS.** Apex `lewis.app` → Vercel; `www` → redirect to apex; `api.lewis.app` → CNAME to
+the Railway service hostname. Both platforms provision Let's Encrypt certificates once
+records resolve.
+
+**Preview deploys are knowingly limited.** Vercel previews get `*.vercel.app`
+hostnames, which are cross-*site* from `lewis.app`: they will not receive the auth
+cookie, and CORS will reject them against the production API. Previews verify build and
+layout only — **authenticated flows will not work in a preview**. The upgrade path is
+Vercel custom preview domains (wildcard subdomains under `lewis.app`), which makes
+previews same-site.
+
+---
+
+## Config and secrets
+
+New settings in [`config.py`](../../../apps/api/lewis_api/config.py):
+
+- `cookie_domain: str | None = None`
+- `cors_origins: list[str] = []` — parsed from a **comma-separated** env value via a
+  validator. `pydantic-settings` parses `list[str]` from the environment as JSON by
+  default, which fails confusingly on `CORS_ORIGINS=https://lewis.app`. The empty default
+  is correct for local development: the Vite proxy keeps the dev loop same-origin, so no
+  CORS is involved and no local configuration is needed.
+- a `database_url` validator normalizing a bare `postgresql://` scheme to
+  `postgresql+asyncpg://`.
+
+| Where | Variables |
+|---|---|
+| Railway (API) | `DATABASE_URL` (referenced from the Postgres service, internal), `JWT_SECRET` (freshly generated), `ANTHROPIC_API_KEY`, `COOKIE_SECURE=true`, `COOKIE_DOMAIN=.lewis.app`, `CORS_ORIGINS=https://lewis.app`, `AGENT_MODEL`, optional `LANGFUSE_*` |
+| Vercel (SPA) | `VITE_API_URL=https://api.lewis.app`, production scope only |
+| GitHub | none |
+
+`JWT_SECRET` in production must be newly generated, not the local development value.
+
+---
+
+## Code changes
+
+**Backend**
+
+1. [`config.py`](../../../apps/api/lewis_api/config.py) — add `cookie_domain`,
+   `cors_origins`, and the `database_url` normalizer.
+2. [`main.py`](../../../apps/api/lewis_api/main.py) — add `CORSMiddleware` with
+   `allow_credentials=True` and explicit origins (no wildcard, which is incompatible with
+   credentials). Delete the `_DIST` mount and SPA catch-all at lines 45–53.
+3. [`auth/routes.py:22`](../../../apps/api/lewis_api/auth/routes.py) — `_set_cookie`
+   passes `domain=settings.cookie_domain`.
+4. [`Dockerfile`](../../../Dockerfile) — delete the `web` build stage entirely (Vercel
+   builds the SPA now); handle `$PORT`.
+
+**The `$PORT` change is required, not cosmetic.** The current `CMD` is exec-form with
+`--port 8000` hardcoded. Railway injects `$PORT` and routes to it, and exec form performs
+no shell expansion, so `${PORT}` would be passed as a literal string. Use
+`--port ${PORT:-8000}` under a shell or an entrypoint that reads the environment; the
+`:-8000` default keeps `docker compose` and local runs working unchanged.
+
+**Frontend**
+
+5. [`api.ts:1`](../../../apps/web/src/api.ts) — `BASE` becomes
+   `import.meta.env.VITE_API_URL ?? "/api"`.
+6. [`sse.ts:26`](../../../apps/web/src/lib/sse.ts) — use that shared base instead of its
+   hardcoded `/api/chat`.
+7. New `vercel.json` with the SPA rewrite.
+
+With `VITE_API_URL` unset, `BASE` falls back to `/api` and the existing Vite proxy
+handles it, so **local development is unchanged** and the split does not leak into the
+dev loop.
+
+**Tests**
+
+- CORS preflight accepted from an allowed origin, rejected otherwise.
+- Cookie carries `Domain` when `cookie_domain` is configured, and omits it when not.
+- `database_url` normalization, both the bare and already-prefixed forms.
+- Frontend base-URL resolution with and without `VITE_API_URL`.
+- Delete [`test_spa.py`](../../../apps/api/tests/test_spa.py). Once the static mount is
+  gone, its assertion only duplicates `test_health.py`. Per CLAUDE.md, remove upstream
+  rather than preserve an exception.
+
+---
+
+## Decisions worth not re-litigating
+
+1. **One domain, two subdomains — not two platform hostnames.** The same-site property
+   is the entire reason cookie auth survives the split. Without it, auth breaks
+   differently in every browser.
+2. **Third-party auth rejected for now.** The existing ~70 lines (argon2 + httpOnly JWT
+   cookie) are a correct implementation of the hard parts. A provider would add a network
+   dependency to the auth path, make migration one-way (you stop holding password hashes),
+   and delete an instructive subsystem. Revisit for SSO/SAML or MFA. The valuable piece of
+   the "auth as a service boundary" lesson is issuance/verification asymmetry, which is a
+   signing-scheme change (HS256 → RS256), not a vendor.
+3. **One Postgres instance.** The schema is more separable than expected —
+   [`saved_jobs`](../../../apps/api/lewis_api/db/models.py) denormalizes `company`,
+   `title`, `url` rather than FK-ing into `jobs`, and `served_jobs` references the corpus
+   by a plain string `job_key` — but candidate fetch must join `served_jobs` (user data)
+   against `jobs` (corpus), and across two databases that becomes an application-level
+   join that loses the index. Logical separation via two schemas is the cheap,
+   reversible version; separate instances wait for the corpus to want its own read
+   replicas.
+4. **The `saved_jobs` denormalization is load-bearing and must be preserved.** It means
+   retiring a stale job can never destroy a user's saved list.
+5. **Migrations pre-deploy, never in the entrypoint.** See CD.
+6. **Additive-only changes for both API contract and schema.** This is what makes
+   rollback safe; see Rollback.
+7. **The web build stage leaves the Dockerfile rather than being fixed.** Fixing the
+   lockfile copy would produce a correct build of an artifact nobody uses. Removing the
+   stage also removes the `_DIST` mount, the Node dependency, and the bug at once.
+
+---
+
+## Verification
+
+In order, after the first deploy:
+
+1. CI green on the PR.
+2. `curl https://api.lewis.app/api/health` returns `{"status": "ok"}`.
+3. Load `https://lewis.app`, sign up.
+4. `Set-Cookie` carries `Domain=.lewis.app; Secure; HttpOnly; SameSite=Lax`.
+5. The cookie rides a subsequent XHR to `api.lewis.app` (i.e. `/api/auth/me` succeeds).
+6. `/api/chat` streams **incrementally**, not as one lump at the end.
+7. A disallowed origin fails CORS preflight.
+
+Step 6 is the one not to skip. Buffered SSE passes every test and only manifests in a
+browser.
+
+**First-deploy ordering.** `CORS_ORIGINS` needs the Vercel domain and `VITE_API_URL`
+needs the Railway domain — a circular dependency. Provision both services, attach both
+custom domains, then set variables, then redeploy both. Otherwise the first deploy lands
+in a broken intermediate state that looks like a real bug.
+
+## Rollback
+
+Railway and Vercel both retain prior deployments and redeploy them in seconds.
+**Migrations do not roll back that way.** That asymmetry is why expand/contract is
+load-bearing rather than ceremony: if every migration is additive, rolling code back is
+always safe because the new columns are merely unused. Violate it once and instant
+rollback stops being instant.
+
+## To verify against platform docs during implementation
+
+These change often enough that they should be confirmed rather than taken from this
+document:
+
+- Availability of Railway's pre-deploy command on the chosen plan.
+- Railway's exact internal-vs-public database variable names.
+- Railway's private network is IPv6-only; `postgres.railway.internal` resolves AAAA.
+  This is the usual cause of "works publicly, times out privately."
+- Current Railway and Vercel pricing. Set a spend limit on the Railway project —
+  billing is usage-based (vCPU, memory, egress), not a flat instance fee.
