@@ -37,6 +37,8 @@ systems seams it creates, with that tradeoff understood and accepted.
 
 ## Non-goals (deferred to follow-on specs)
 
+- Replacing `MemorySaver` with `AsyncPostgresSaver`. Required before the API can run
+  more than one instance — see the constraint under Architecture.
 - The corpus maintenance worker (find new jobs, retire stale ones)
 - Splitting `identity` and `corpus` into separate Postgres schemas
 - Moving JWT signing from HS256 to RS256/EdDSA
@@ -53,7 +55,7 @@ systems seams it creates, with that tradeoff understood and accepted.
               html, js/         \ fetch + sse, cookies
                      /           \
       talkwithlewis.com       api.talkwithlewis.com
-       (vercel, static)      (railway, fastapi × n)
+       (vercel, static)     (railway, fastapi × 1 — see below)
                                 /       \
                            sql /         \ llm calls
                               /           \
@@ -73,6 +75,25 @@ Two origins, **one registrable domain**. This is load-bearing: `talkwithlewis.co
 Deploying to `*.vercel.app` + `*.up.railway.app` would be genuinely cross-site — both
 are on the Public Suffix List — and would break cookie auth in a browser-dependent way.
 **A custom domain is a prerequisite, not a polish step.**
+
+### Constraint: the API must run exactly one instance
+
+[`main.py:24-26`](../../../apps/api/lewis_api/main.py) builds the LangGraph agent with
+`MemorySaver()` — an in-process, in-memory checkpointer. Conversation and clarify state
+therefore lives in the process, not in Postgres. Two consequences:
+
+- **Replicas must stay at 1.** With more, a user's clarify state sits on whichever
+  instance served the first turn; a follow-up routed elsewhere silently loses it. The
+  symptom is intermittent context loss that looks like a model failure, not an
+  infrastructure one.
+- **Every deploy drops in-flight conversation state**, because the process restarts.
+
+Neither blocks this deploy — Railway defaults to one replica and there are no users — but
+the API is *not* horizontally scalable until `MemorySaver` is replaced with
+`AsyncPostgresSaver`. `langgraph-checkpoint-postgres` is already a dependency in
+[`pyproject.toml`](../../../apps/api/pyproject.toml), so the swap is a code change with
+tests rather than a new dependency. It is a **follow-on spec**, and it is the real
+prerequisite for scaling out.
 
 **The domain is registered: `talkwithlewis.com`.** Being a `.com` it is not
 HSTS-preloaded, so the hostname remains usable over plain HTTP if that is ever needed —
@@ -139,8 +160,12 @@ Health check `/api/health`. Custom domain `api.talkwithlewis.com`. Postgres as a
 service in the **same project and region**, reached over the private network so queries
 do not incur egress.
 
-**Migrations run as Railway's pre-deploy command**, `alembic upgrade head` — not in the
-container entrypoint:
+**Migrations run as Railway's pre-deploy command**, `uv run alembic upgrade head` — not
+in the container entrypoint. [`alembic/env.py:27`](../../../apps/api/alembic/env.py) reads
+its URL from `get_settings().database_url` and
+[`env.py:72`](../../../apps/api/alembic/env.py) uses `async_engine_from_config`, so
+migrations need the same `postgresql+asyncpg://` URL the app does — **the normalizer fixes
+both in one place**, and no separate migration URL is required.
 
 - In the entrypoint, migrations run on every instance boot. With more than one instance
   they race, boot couples to migration time, and a bad migration crash-loops every
