@@ -83,3 +83,11 @@ jobs:
       - run: pnpm --filter lewis-web test
       # tsc -b && vite build catches failures tsc --noEmit does not.
       - run: pnpm --filter lewis-web build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Context is apps/api, matching the Root Directory Railway builds from.
+      # Built, never pushed — this is a compile check for the image.
+      - run: docker build -t lewis-api:ci apps/api
