@@ -338,3 +338,122 @@ async def test_chat_tolerates_a_legacy_flat_structured_prefs_row(
         "/api/chat", json={"message": "anything", "conversation_id": "c1"}
     )
     assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_node_raising_mid_turn_still_answers_and_still_saves_prefs(
+    client, db_session, monkeypatch
+):
+    """Final-review I5 regression test.
+
+    An exception from any graph node escaped the `async for`, so both
+    write-backs were skipped and the client got no narrative, no clarify and
+    no done frame — the user saw their own message and nothing else, with
+    their just-stated preferences silently dropped."""
+    new_prefs = {"role_family": {"values": ["ml_engineering"], "strength": "hard"}}
+
+    async def fake_run_agent(graph, **kwargs):
+        yield {"type": "status", "text": "Searching your matches…"}
+        yield {
+            "type": "done",
+            "count": 0,
+            "served_keys": [],
+            "prefs": new_prefs,
+            "prefs_fingerprint": "fp-abc",
+        }
+        raise RuntimeError("narration blew up")
+
+    monkeypatch.setattr(chat_routes, "run_agent", fake_run_agent)
+    app.state.agent_graph = object()
+
+    await client.post(
+        "/api/auth/signup", json={"email": "boom@e.com", "password": "hunter22"}
+    )
+    resp = await client.post(
+        "/api/chat", json={"message": "ml roles", "conversation_id": "c1"}
+    )
+    assert resp.status_code == 200
+    # The user is told something, and the client's stream terminates cleanly.
+    assert "event: narrative" in resp.text
+    assert "Something went wrong on my end" in resp.text
+    assert "event: done" in resp.text
+
+    # ...and the turn's preferences were still written.
+    prof = await client.get("/api/profile")
+    assert prof.json()["structured_prefs"] == new_prefs
+
+
+@pytest.mark.asyncio
+async def test_prefs_are_written_before_served_jobs(client, monkeypatch):
+    """Final-review I6. Both writes happen after the last yield, so an SSE
+    disconnect between them loses the second one. Preferences must not be
+    the second one: losing them is unrecoverable, while a lost served-job
+    record self-heals next turn (the fingerprint join is fail-open)."""
+    order = []
+
+    original_prefs = chat_routes._persist_prefs
+    original_served = chat_routes._record_served_jobs
+
+    async def spy_prefs(*args, **kwargs):
+        order.append("prefs")
+        return await original_prefs(*args, **kwargs)
+
+    async def spy_served(*args, **kwargs):
+        order.append("served")
+        return await original_served(*args, **kwargs)
+
+    monkeypatch.setattr(chat_routes, "_persist_prefs", spy_prefs)
+    monkeypatch.setattr(chat_routes, "_record_served_jobs", spy_served)
+
+    async def fake_run_agent(graph, **kwargs):
+        yield {
+            "type": "done",
+            "count": 1,
+            "served_keys": ["https://x.com/a/1"],
+            "prefs": {
+                "role_family": {"values": ["ml_engineering"], "strength": "hard"}
+            },
+            "prefs_fingerprint": "fp-abc",
+        }
+
+    monkeypatch.setattr(chat_routes, "run_agent", fake_run_agent)
+    app.state.agent_graph = object()
+
+    await client.post(
+        "/api/auth/signup", json={"email": "order@e.com", "password": "hunter22"}
+    )
+    resp = await client.post(
+        "/api/chat", json={"message": "ml roles", "conversation_id": "c1"}
+    )
+    assert resp.status_code == 200
+    assert order == ["prefs", "served"]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_serving_nothing_does_not_open_a_write_session(
+    client, monkeypatch
+):
+    """The served-job write opened a session and issued a no-op commit on
+    every turn that showed no jobs — which is most of them."""
+    opened = []
+    real_maker = chat_routes.async_session_maker
+
+    def counting_maker():
+        opened.append(1)
+        return real_maker()
+
+    async def fake_run_agent(graph, **kwargs):
+        yield {"type": "done", "count": 0, "served_keys": [], "prefs": {}}
+
+    monkeypatch.setattr(chat_routes, "run_agent", fake_run_agent)
+    app.state.agent_graph = object()
+    await client.post(
+        "/api/auth/signup", json={"email": "empty@e.com", "password": "hunter22"}
+    )
+
+    monkeypatch.setattr(chat_routes, "async_session_maker", counting_maker)
+    resp = await client.post(
+        "/api/chat", json={"message": "hi", "conversation_id": "c1"}
+    )
+    assert resp.status_code == 200
+    assert len(opened) == 1  # prefs only
