@@ -1,0 +1,103 @@
+# .github/workflows/ci.yml
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push to the same PR makes the in-flight run obsolete. Runs on `main`
+# are the historical record, so those are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/api
+    services:
+      # Credentials match tests/conftest.py's TEST_DATABASE_URL fallback, so
+      # the suite needs no env override. POSTGRES_USER is a superuser, which
+      # is what lets the _ensure_test_db fixture CREATE DATABASE lewis_test.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: lewis
+          POSTGRES_PASSWORD: lewis_local_dev
+          POSTGRES_DB: lewis
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lewis"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: apps/api/uv.lock
+
+      # --locked fails if uv.lock is stale rather than silently updating it.
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run black --check .
+      - run: uv run pytest -q
+      # Proves migrations execute, then that they still match the models —
+      # `alembic check` exits non-zero if autogenerate would produce ops.
+      - run: uv run alembic upgrade head
+      - run: uv run alembic check
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Corepack otherwise prompts before downloading pnpm, which hangs CI.
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Resolves pnpm from the root package.json's `packageManager` field.
+      # Deliberately does NOT restate the version — one source of truth.
+      - run: corepack enable
+
+      - name: Locate the pnpm store
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: ${{ runner.os }}-pnpm-store-
+
+      # From the repo root: pnpm-lock.yaml is a workspace lockfile.
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter lewis-web typecheck
+      - run: pnpm --filter lewis-web test
+      # tsc -b && vite build catches failures tsc --noEmit does not.
+      - run: pnpm --filter lewis-web build
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # Context is apps/api, matching the Root Directory Railway builds from.
+      # Built, never pushed — this is a compile check for the image.
+      - run: docker build -t lewis-api:ci apps/api
