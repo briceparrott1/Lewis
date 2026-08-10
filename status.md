@@ -2,118 +2,100 @@
 
 **As of 2026-08-09** | Repo: https://github.com/briceparrott1/Lewis | Branch: `worktree-job-matching-redesign`
 
-## 🟢 COMPLETE (pending final review + PR) — Job Matching Redesign (18 of 18 tasks)
+## 🟢 Job Matching Redesign — COMPLETE, PR open, awaiting merge
 
-**Resume point for a fresh session. Read this section first.**
+All 18 tasks implemented, reviewed, and verified. **The only remaining step is
+merging the PR into `main`.**
 
-- **Spec:** `docs/superpowers/specs/2026-08-09-job-matching-redesign-design.md` (`c4f4857`)
-- **Plan:** `docs/superpowers/plans/2026-08-09-job-matching-redesign.md` (`af76d7c`) — 18 tasks, 4 phases
-- **Branch:** `worktree-job-matching-redesign`, working directly in the main
-  checkout (not a worktree) — the human partner directed this explicitly.
-- **Method:** `superpowers:subagent-driven-development`. Main thread is
-  orchestrator-only; sonnet subagents implement and review each task.
+- **Spec:** `docs/superpowers/specs/2026-08-09-job-matching-redesign-design.md`
+- **Plan:** `docs/superpowers/plans/2026-08-09-job-matching-redesign.md` (18 tasks, 4 phases)
+- **Method:** `superpowers:subagent-driven-development` — a fresh subagent per
+  task, a scoped review after each, then a whole-branch review on Opus and one
+  fix wave.
 
-### How to resume
+**Verification:** 221 backend tests (from a 91-test baseline), 39 frontend
+tests, `black` + `ruff` clean, `tsc --noEmit` clean, migrations at
+`a1b7c4e90f21`. A live end-to-end smoke test passed all seven steps against the
+real corpus.
 
-1. `git log --oneline main..worktree-job-matching-redesign` — the commits are
-   the ground truth for what is done.
-2. The SDD ledger is at
-   `.superpowers/sdd/2026-08-09-job-matching-redesign/progress.md`. **That
-   directory is gitignored** — if it still exists it has the full per-task
-   history, review findings, and orchestrator rulings. If it is gone,
-   this section plus `git log` is the recovery map.
-3. Continue at the first task below without a `complete` marker, using
-   `scripts/task-brief` from the subagent-driven-development skill.
+### What shipped
 
-### Task status
+Jobs now live in Postgres, tagged once at ingest, instead of being fetched live
+every turn. Three narrow schema-constrained LLM calls project **job postings**,
+the **resume**, and the **conversation** into one shared taxonomy; everything
+between those projections is plain Python and SQL. Matching is deterministic and
+explainable — every result carries a **match record**, and the narration may only
+say what that record supports, so an explanation cannot claim a fit the matcher
+didn't find. The graph classifies each turn into a closed intent enum with a
+graceful out-of-scope path.
 
-| # | Task | Status |
-|---|------|--------|
-| 1 | Taxonomy module | ✅ complete — `e119608`, review clean |
-| 2 | Schema: companies, jobs, profile/served columns | ✅ complete — `b618b3f`, migration `781953e7bc0d` |
-| 3 | Normalize + repository (upsert, sweep-close) | ✅ complete — `5238350`, 2 findings fixed |
-| 4 | LLM tagger | ✅ complete — `92e74eb`, 3 findings fixed over 2 rounds |
-| 5 | Ingestion pipeline | ✅ complete — `cd57e56`, review clean |
-| 6 | Seed script + golden fixture corpus | ✅ complete — `8cc854f` (**budget spent, see below**) |
-| 7 | Preference model + fingerprint | ✅ complete — `060bc3b` |
-| 8 | Resume experience extractor | ✅ complete — `c504b61` |
-| 9 | Scorer + match records | ✅ complete — `6a3bb7f` |
-| 10 | Candidate query | ✅ complete — `9418cb7` (2 Critical-class bugs fixed) |
-| 11 | `match()` + golden tests | ✅ complete — `06bae77` |
-| 12 | Classify call | ✅ complete — `ae243aa` |
-| 13 | Routing function | ✅ complete — `b0ce8c0` |
-| 14 | Clarify, four triggers | ✅ complete — `0744b55` |
-| 15 | Narrate match records | ✅ complete — `73e0e14` |
-| 16 | Rebuild the graph | ✅ complete — `ced702e` (2 Critical fixed) |
-| 17 | Wire chat route, delete old pipeline | ✅ complete — `13b82f2` (1 Critical fixed) |
-| 18 | Live smoke test | ✅ complete — all 7 steps passed live; found + fixed a Critical in `classify` (`e279582`) |
+Deleted: `agent/rank.py`, `agent/prefilter.py`, `agent/prefs.py`.
 
-Suite is at **196 passing** (baseline was 91), black + ruff clean at every commit.
+### Corpus and budget
 
-### Standing decisions made this session (do not re-litigate)
+The seed ran **once** at `--boards 90`: 90 companies, **5,495 jobs upserted**,
+**2,560 tagged (46.6%)**, ~$1.5 spent — the plan's ~$2–3 estimate assumed far
+fewer jobs per board. Tagging stopped deliberately at 46.6%: untagged rows are
+invisible to `fetch_candidates` (it filters on `taxonomy_version`), and
+`tag_untagged` only selects stale rows, so re-running
+`scripts/seed_jobs.py --boards 90` finishes the rest without re-paying for the
+2,560 already done. **Budget remaining: roughly $15–16 of the original $20.**
 
-1. **Task 4 `apply_tags` keys by `external_id` alone** — a cross-company /
-   cross-batch collision bug in the plan's own code. Human partner authorized
-   fixing it. Signature is now `apply_tags(session, jobs, tags)` (3-arg,
-   batch-scoped) — **Task 5's pipeline must call it that way**, not the
-   brief's 2-arg form.
-2. **Task 16's `relaxation` clarify trigger is unreachable as planned**
-   (`search` sets `pending_offer` → `respond` → END, and `route()` sends any
-   turn with `pending_offer` straight to `search`, so the offer is never
-   spoken). Human partner authorized wiring it up during Task 16.
-3. **Task 18** was to be a hand-off, then superseded: run it, then open a PR
-   and stop before merging to main.
-4. **Migration `781953e7bc0d`** adds `NOT NULL` jsonb columns using a
-   temporary `server_default='{}'::jsonb` that is dropped immediately after —
-   required because the dev DB had existing rows. Verified to leave no
-   lingering default on either an empty or a populated database.
-5. **`ix_jobs_skill_tags` (GIN) exists only in the migration**, not in the ORM
-   `__table_args__`. Any future `alembic revision --autogenerate` will propose
-   dropping it — edit that out.
-6. Ruff `UP017` rejects `timezone.utc`, which the plan's brief code uses
-   throughout. Write `datetime.UTC` (same object).
-
-### Task 6 actuals — the corpus and what it cost
-
-The seed ran **once**, `--boards 90`. Real numbers, materially different from
-the plan's estimate:
-
-- 90 companies, **5,495 jobs upserted** (~61/board — the plan's ~$2–3 estimate
-  assumed far fewer).
-- **2,560 jobs tagged (46.6%)**, ~$1.5 spent. The seed's background process was
-  killed partway when its subagent returned control — not a code failure.
-- **Decision: stopped there deliberately.** Tagging the remaining ~2,935 costs
-  ~$1.70 and buys nothing here — untagged rows are invisible to
-  `fetch_candidates` (it filters on `taxonomy_version == TAXONOMY_VERSION`).
-  Fully resumable at no double cost whenever wanted: `tag_untagged` only
-  selects stale rows, so re-running `scripts/seed_jobs.py --boards 90` will not
-  re-pay for the 2,560 already tagged.
-- Budget remaining: roughly **$16–17** of the original $20.
-
-The committed fixture (`apps/api/tests/fixtures/tagged_jobs.json`) is 60 jobs /
-21 companies (max 3 each) / 22 role families, generated by the real tagger and
+The committed golden fixture (`apps/api/tests/fixtures/tagged_jobs.json`) is 60
+jobs / 21 companies / 22 role families, generated by the real tagger and
 byte-reproducible from `scripts/dump_fixtures.py`.
 
-**Why the dumper deviates from the plan:** the plan's `ORDER BY url LIMIT 60`
-returns 60 jobs from a *single* company, because URL ordering clusters by board
-token. With `COMPANY_CAP = 2` in `select_results`, every golden result set would
-have capped at 2 jobs regardless of preferences, and Task 11's
-`test_company_diversity_cap_still_applies` would have asserted against a corpus
-incapable of exercising diversity. The dumper now takes a company-diverse,
-deterministic slice.
+### Decisions worth not re-litigating
 
-**The core idea:** move the LLM from the middle of the pipeline to its edges. Three narrow, schema-constrained calls project job postings, the resume, and the conversation into **one shared taxonomy**; everything between those projections is plain Python and SQL. Jobs live in Postgres, tagged once at ingest, instead of being fetched live every turn. Matching becomes deterministic, explainable (every result carries a **match record** the narration must work from), and testable via golden-file tests. The graph gains a closed intent enum with a graceful out-of-scope path, so it behaves like a recruiter without becoming unbounded.
+1. **The fixture dumper deviates from the plan.** The plan's `ORDER BY url
+   LIMIT 60` returns 60 jobs from a *single* company (URL ordering clusters by
+   board token). With `COMPANY_CAP = 2`, every golden result set would have
+   capped at 2 regardless of preferences, and the diversity test would have run
+   against a corpus incapable of exercising diversity. The dumper now takes a
+   company-diverse deterministic slice.
+2. **`apply_tags` is batch-scoped** (`apply_tags(session, jobs, tags)`). The
+   plan keyed tags by `external_id` alone, which is unique only per board — one
+   company's facets could land on another's job.
+3. **The SQL prefilter case-folds and never excludes unknowns.** The plan's
+   `.in_()` dropped `NULL`/`"unknown"` rows that `passes_hard()` keeps. On the
+   real corpus 85.7% of tagged jobs have `location_city IS NULL`, so a hard
+   location preference was discarding six-sevenths of the eligible corpus.
+   `UNKNOWN_SENTINELS` now lives once in `score.py` and the SQL builds from it.
+4. **The relaxation offer is wired up** (`respond → clarify` when results are
+   thin), and each hard constraint is offered **at most once** — the first
+   wiring looped forever when declined.
+5. **`classify`'s JSON Schema constrains the taxonomy enums.** It previously
+   allowed free-form strings, so a real model emitting `"backend engineering"`
+   (space, not underscore) had its `role_family` silently dropped — the
+   highest-weighted facet in the system. Found only by the live smoke test.
+6. **Migration `781953e7bc0d`** adds `NOT NULL` jsonb columns via a temporary
+   `server_default` that is dropped immediately after.
+7. Ruff `UP017` rejects `timezone.utc` — write `datetime.UTC`.
 
-**Start a fresh session for implementation** — read the plan, not this session's history. Five things to watch, all encoded in the plan's task ordering:
-1. The taxonomy module is a shared dependency of all three extractors — Task 1, before anything else, never parallelized.
-2. All schema changes are Task 2 alone; parallel Alembic revisions produce conflicting chains.
-3. Fixtures come from the **real** tagger (Task 6), before the matcher — hand-authored tags drift from what the tagger emits.
-4. Every task brief must say "mock the LLM." Only Task 6 (seed) and Task 18 (smoke) may spend budget.
-5. `## Task N:` headings are numbered globally 1–18 — required by `task-brief`.
+### Follow-ups (none block merge)
 
-**One known deviation from the spec**, flagged in the plan's self-review: the tagger uses the ordinary Messages API rather than the Batch API. Batching happens per call, which captures most of the saving; moving to `messages.batches` is a change inside `tagger.py` with no caller impact. If budget is tight when Task 6 runs, do that migration first.
+- **Delete `seniority.filter_by_seniority`** — now a provable no-op (0 removals
+  across all 25 hard level-combinations; stubbing it to identity changed 0/25
+  outputs), because `passes_hard` already uses exact case-folded equality. It is
+  misleading dead code: a reader infers hard seniority is tier-aware when it is
+  exact-match.
+- **`tests/conftest.py` has a shared-database race** — per-test
+  `create_all`/`drop_all` against one physical `lewis_test` DB, so concurrent
+  runs corrupt each other. Harmless serially, a landmine the moment anyone adds
+  `-n auto`. Fix by suffixing the DB name with `PYTEST_XDIST_WORKER`/PID.
+- **Score is no longer rendered anywhere in the SPA** (the badge was removed
+  when scores went from 0–100 ints to small, sometimes-negative floats). Decide
+  whether to show it in a form that reads sensibly.
+- Finish tagging the remaining ~2,935 jobs (~$1.70) when a fuller corpus is
+  wanted.
+- Dead `resume_text` threading through `AgentState`; the no-op `ingest` graph
+  node; `state.py`'s `Job`/`RankedJob` TypedDicts no longer describing what
+  `fetch_candidates` actually emits.
+- `ix_jobs_skill_tags` is in the ORM now, but `db/models.py` still has no other
+  `__table_args__` — keep an eye on autogenerate.
+- `served_jobs.match_record` is written but never read back.
 
-**Budget note:** the initial seed is deliberately scoped to ~80–100 boards (~$2–3) rather than all 252, to leave room in the remaining ~$18.
+---
 
 ---
 
