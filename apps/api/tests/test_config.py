@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from lewis_api.config import Settings, get_settings
+from lewis_api.config import Settings, _find_root_env, get_settings
 
 _ENV_EXAMPLE = Path(__file__).resolve().parents[3] / ".env.example"
 
@@ -49,3 +49,32 @@ def test_env_example_does_not_advertise_test_only_variables():
     """TEST_DATABASE_URL belongs to the test harness, not to an app env
     template that a deploy platform will import verbatim."""
     assert "TEST_DATABASE_URL" not in _ENV_EXAMPLE.read_text()
+
+
+def test_shallow_container_layout_resolves_to_no_env_file(monkeypatch):
+    """Regression test for the original `IndexError: 3`: a container-shallow
+    source tree (`/app/lewis_api/config.py`, three ancestors) must degrade to
+    'no env file', not crash and not guess at a path."""
+    monkeypatch.setattr(Path, "is_file", lambda self: False)
+    assert _find_root_env(Path("/app/lewis_api/config.py")) is None
+
+
+def test_env_file_in_an_ancestor_directory_is_found(tmp_path):
+    root_env = tmp_path / ".env"
+    root_env.write_text("")
+    fake_config_file = tmp_path / "lewis_api" / "config.py"
+    assert _find_root_env(fake_config_file) == root_env
+
+
+def test_env_file_at_the_filesystem_root_is_never_returned(tmp_path, monkeypatch):
+    """The upward search must stop short of `/` (`parents[:-1]`): a stray
+    `/.env` baked into a base image must never be silently loaded, even if
+    one exists. Simulated via monkeypatch rather than writing to the real
+    filesystem root."""
+
+    def fake_is_file(self: Path) -> bool:
+        return self == Path("/.env")
+
+    monkeypatch.setattr(Path, "is_file", fake_is_file)
+    fake_config_file = tmp_path / "lewis_api" / "config.py"
+    assert _find_root_env(fake_config_file) is None

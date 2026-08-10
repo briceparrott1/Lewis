@@ -5,12 +5,27 @@ from typing import Annotated
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-# The repo-root `.env`, for local development. In the container the source
-# lives at `/app`, which has no fourth ancestor — so resolve defensively rather
-# than crashing on import. pydantic-settings accepts `env_file=None`, and
-# deployments supply real environment variables anyway.
-_PARENTS = Path(__file__).resolve().parents
-_ROOT_ENV = _PARENTS[3] / ".env" if len(_PARENTS) > 3 else None
+
+def _find_root_env(config_file: Path) -> Path | None:
+    """The repo-root `.env`, for local development only. Containers get real
+    environment variables and have no repo root — return None there rather
+    than guessing at a path.
+
+    Searches upward from `config_file` for a `.env`, stopping short of the
+    filesystem root (`parents[:-1]`) so a stray `/.env` in a base image can
+    never be silently loaded. Depending on a file's existence rather than a
+    fixed ancestor depth means a future layout change degrades to "no env
+    file" instead of crashing (too shallow) or loading the wrong one (too
+    deep).
+    """
+    for parent in config_file.resolve().parents[:-1]:
+        candidate = parent / ".env"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+_ROOT_ENV = _find_root_env(Path(__file__))
 
 
 class Settings(BaseSettings):
