@@ -130,6 +130,12 @@ root** → `pnpm --filter lewis-web typecheck` → `test` → `build`. Install m
 root because the lockfile is a workspace lockfile. Running `build` matters: `tsc -b` and
 `vite build` catch failures `tsc --noEmit` does not.
 
+`corepack enable` is sufficient — and correct — because the new root `package.json`
+carries `"packageManager": "pnpm@11.20.0"`. Corepack resolves the version from the
+manifest, so the workflow does not restate it. Pinning the version in the workflow instead
+would reintroduce exactly the unpinned/duplicated-resolution problem this spec exists to
+eliminate.
+
 **Job `docker`** — `docker build apps/api` without pushing, matching the build context
 Railway uses. This is what makes the two lockfile bugs in Problem 3 impossible to
 reintroduce: with `uv.lock` copied explicitly rather than globbed, a missing or stale
@@ -178,11 +184,22 @@ migration must be backward compatible with the currently-deployed code. Expand/c
 add a nullable column → deploy code that writes it → backfill → tighten the constraint in
 a later migration.
 
-**Vercel, SPA.** Root directory stays at the **repo root** — pointing it at `apps/web`
-would run `pnpm install` where there is no lockfile and break `--frozen-lockfile`. Build
-command `pnpm --filter lewis-web build`, output directory `apps/web/dist`. A
-`vercel.json` supplies the SPA fallback rewrite, taking over the job
+**Vercel, SPA.** Root Directory `apps/web`, with build command `pnpm build` and output
+directory `dist` — both Vercel defaults for a Vite project, so there is nothing to
+override. A `vercel.json` supplies the SPA fallback rewrite, taking over the job
 [`main.py:51-53`](../../../apps/api/lewis_api/main.py) does today.
+
+This works **because a root `package.json` is added** (see Code changes). Vercel detects
+the pnpm workspace from `pnpm-workspace.yaml` plus the root manifest and installs from the
+workspace root while building from `apps/web`. Without the root manifest, an
+`apps/web`-rooted install finds no lockfile and `--frozen-lockfile` breaks — which is why
+an earlier draft of this spec forced the root directory to the repo root instead. Adding
+the missing manifest is the upstream fix; forcing the root directory was the workaround.
+
+Verify during implementation: if Vercel's workspace detection does not install from the
+root, fall back to Root Directory = repo root with build command
+`pnpm --filter lewis-web build` and output `apps/web/dist`. The fallback is a settings
+change, not a code change.
 
 **DNS.** Apex `talkwithlewis.com` → Vercel; `www` → redirect to apex; `api.talkwithlewis.com` → CNAME to
 the Railway service hostname. Both platforms provision Let's Encrypt certificates once
@@ -271,6 +288,16 @@ dead port, which is indistinguishable in the logs from the application having cr
 Pinning both to 8000 also makes `docker run` locally and production listen on the same
 port via the `:-8000` fallback.
 
+**Workspace**
+
+4b. **Add a root `package.json`** — `{ "name": "lewis", "private": true,
+   "packageManager": "pnpm@11.20.0" }`. A pnpm workspace is expected to have a root
+   manifest; this repo has `pnpm-workspace.yaml` and a root lockfile but no root
+   `package.json`, and that omission is the shared root cause behind three separate
+   symptoms: Vercel and Railway both mis-autodetecting `apps/web`, and CI having no
+   declarative pnpm version to resolve. Adding it fixes all three upstream instead of
+   working around each.
+
 **Frontend**
 
 5. [`api.ts:1`](../../../apps/web/src/api.ts) — `BASE` becomes
@@ -333,13 +360,13 @@ dev loop.
    build dependency, and the pnpm bug in one move. `apps/api/Dockerfile` wins because its
    build context is naturally scoped to what it builds, which also lets Railway scope
    rebuilds — frontend-only commits stop redeploying the API.
-8. **Autodetect gets the monorepo wrong on both platforms, in opposite directions.**
-   Vercel guesses `apps/web` (wrong — the workspace lockfile lives at the root) and
-   Railway guesses `apps/web` too (wrong — the API is `apps/api`). Neither can infer this;
-   both need explicit root-directory configuration. A Railway service auto-named
-   `lewis-web` is the tell that it detected
-   [`apps/web/package.json`](../../../apps/web/package.json) and likely selected a Node
-   builder instead of the Dockerfile.
+8. **Both platforms mis-autodetect the monorepo, and the cause is one missing file.**
+   Vercel guesses `apps/web` and Railway named its service `lewis-web`, both having found
+   [`apps/web/package.json`](../../../apps/web/package.json) as the only manifest in the
+   repo. The fix is to add the root `package.json` a pnpm workspace should already have,
+   not to override the root directory on each platform. With it, Vercel's guess of
+   `apps/web` becomes *correct* and Railway still needs `apps/api` set explicitly (the API
+   is genuinely not where the Node manifest is).
 
 ---
 
