@@ -83,10 +83,14 @@ async def apply_tags(session: AsyncSession, jobs: list[Job], tags: list[dict]) -
 
     Every tag is cleaned before any job is mutated, so a single malformed tag
     (raising out of `_clean`) can't leave some jobs in this batch partially
-    written while aborting the rest — the caller's per-batch try/except can
-    treat the whole batch as not-yet-applied without needing a rollback that
-    would expire (and thus break sync attribute access to) jobs in batches
-    still to come.
+    written while aborting the rest — nothing has been touched when it raises.
+
+    A failure in the commit itself is different, and the caller (`tag_jobs`)
+    does roll back for it: a failed commit poisons the session's transaction
+    for every batch that follows. That rollback expires this batch's `jobs`,
+    which is safe only because `tag_jobs` discards them immediately and loads
+    the next batch fresh — do not start reading attributes off `jobs` after a
+    failed batch.
     """
     by_external_id: dict[str, list[Job]] = {}
     for job in jobs:

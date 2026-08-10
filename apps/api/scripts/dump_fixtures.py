@@ -15,24 +15,13 @@ from sqlalchemy import select
 
 from lewis_api.db.base import async_session_maker
 from lewis_api.db.models import Company, Job
+from lewis_api.jobs_db.repository import _ROW_FIELDS
 
 OUT = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "tagged_jobs.json"
 
-FIELDS = (
-    "external_id",
-    "url",
-    "title",
-    "role_family",
-    "seniority",
-    "work_mode",
-    "employment_type",
-    "location_city",
-    "location_region",
-    "location_country",
-    "skill_tags",
-    "facets",
-    "taxonomy_version",
-)
+# Imported, not re-typed: a fixture whose columns drift from the real candidate
+# row is a fixture that stops testing the real pipeline.
+FIELDS = _ROW_FIELDS
 
 TARGET = 60
 # A board's job URLs all share one prefix, so ordering by URL alone clusters
