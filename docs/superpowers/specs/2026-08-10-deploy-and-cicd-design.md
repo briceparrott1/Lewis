@@ -39,6 +39,16 @@ systems seams it creates, with that tradeoff understood and accepted.
 
 - Replacing `MemorySaver` with `AsyncPostgresSaver`. Required before the API can run
   more than one instance — see the constraint under Architecture.
+- **Making CI exercise Alembic.** Found by the Phase 1 whole-branch review. The suite
+  builds its schema with `Base.metadata.create_all`
+  ([`conftest.py`](../../../apps/api/tests/conftest.py)), no test references Alembic, and
+  [`pyproject.toml`](../../../apps/api/pyproject.toml) excludes `alembic/versions` from
+  both ruff and black. So migrations are never run, linted, or compared against the
+  models. Add a column and forget the migration and every check passes green, while
+  Railway's pre-deploy `alembic upgrade head` succeeds as a no-op against a production
+  database that lacks the column. This is the one place CI's green signal is actively
+  misleading about deployability. Fix by running `alembic upgrade head` against the CI
+  service container, or asserting that autogenerate produces an empty diff.
 - The corpus maintenance worker (find new jobs, retire stale ones)
 - Splitting `identity` and `corpus` into separate Postgres schemas
 - Moving JWT signing from HS256 to RS256/EdDSA
