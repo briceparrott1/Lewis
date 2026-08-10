@@ -187,8 +187,9 @@ Health check `/api/health`. Custom domain `api.talkwithlewis.com`. Postgres as a
 service in the **same project and region**, reached over the private network so queries
 do not incur egress.
 
-**Migrations run as Railway's pre-deploy command**, `uv run alembic upgrade head` — not
-in the container entrypoint. [`alembic/env.py:27`](../../../apps/api/alembic/env.py) reads
+**Migrations run as Railway's pre-deploy command**, `/app/.venv/bin/alembic upgrade head`
+(not `uv run alembic …` — see the Dockerfile item on why `uv run` re-syncs dev
+dependencies at deploy time) — and not in the container entrypoint. [`alembic/env.py:27`](../../../apps/api/alembic/env.py) reads
 its URL from `get_settings().database_url` and
 [`env.py:72`](../../../apps/api/alembic/env.py) uses `async_engine_from_config`, so
 migrations need the same `postgresql+asyncpg://` URL the app does — **the normalizer fixes
@@ -294,6 +295,17 @@ No `cookie_domain` setting is added. The session cookie stays **host-only**, sco
      dependencies before the source exists is both the correct layer-caching order and
      what makes `uv sync` viable with only `pyproject.toml` and `uv.lock` present.
    - **Handle `$PORT`** (see below).
+   - **Stop invoking the app through `uv run`.** Confirmed against a real Railway deploy:
+     the image builds with `uv sync --no-dev`, but `uv run` re-syncs the environment on
+     every invocation using the *default* groups — which include `dev`. The deploy log
+     shows `Downloading ruff (10.9MiB)` and `Downloading black (1.8MiB)` during **Starting
+     Container**, followed by `Uninstalled 10 packages / Installed 21 packages`. So the
+     build-time `--no-dev` is silently undone at runtime: the container reinstalls its
+     dependencies on every start, pulls test and lint tooling into production, and makes
+     both boot and deploy depend on PyPI being reachable. Call the built virtualenv
+     directly — `/app/.venv/bin/uvicorn` in `CMD`, and `/app/.venv/bin/alembic upgrade
+     head` as Railway's pre-deploy command — so the image runs exactly what it built, with
+     no network access required to start.
 
 **The `$PORT` change is required, not cosmetic.** The current `CMD` is exec-form with
 `--port 8000` hardcoded, and exec form performs no shell expansion, so `${PORT}` would be
