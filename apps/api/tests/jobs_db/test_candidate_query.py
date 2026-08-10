@@ -261,7 +261,12 @@ async def test_row_shape_matches_the_committed_fixture_exactly(db_session):
     await _seed(db_session)
     rows = await repository.fetch_candidates(db_session, {}, exclude_urls=set())
     fixture = json.loads(FIXTURE_PATH.read_text())
-    assert set(rows[0].keys()) == set(fixture[0].keys())
+    # `source` is the one known difference: it was added to _ROW_FIELDS after
+    # the fixture was frozen (a saved job requires it), and the fixture is
+    # pinned by the golden tests, so it isn't regenerated for a field the
+    # matcher never reads. Any *other* drift is a real one.
+    assert set(rows[0]) - set(fixture[0]) == {"source"}
+    assert set(fixture[0]) - set(rows[0]) == set()
 
 
 async def test_filters_on_role_family_and_excludes_closed_and_untagged(db_session):

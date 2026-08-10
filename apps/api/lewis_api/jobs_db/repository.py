@@ -127,10 +127,13 @@ def _matches_or_unknown(column, values):
     means a future facet added here can't reintroduce the asymmetry.
 
     Tradeoff: `func.lower(column)` cannot use ix_jobs_role_family or
-    ix_jobs_location_city, so both filters run as sequential scans. Harmless
-    at today's scale (2,560 open+tagged rows). A functional index isn't added
-    here — schema changes were scoped to Task 2, not this task — so whoever
-    profiles this later should know the index exists but isn't hit.
+    ix_jobs_location_city. `EXPLAIN (ANALYZE, BUFFERS)` on the real corpus
+    shows the plan falling back to an Index Scan on ix_jobs_taxonomy_version
+    (2,560 rows in, 321 out) with the `lower(...)` comparisons applied as a
+    post-scan Filter — so the facet indexes are built but never used. Harmless
+    at today's scale. A functional index isn't added here — schema changes
+    were scoped to Task 2, not this task — so whoever profiles this later
+    should know those indexes exist but aren't hit.
     """
     folded = [_fold(v) for v in values]
     return (
@@ -140,7 +143,11 @@ def _matches_or_unknown(column, values):
     )
 
 
+# The job columns a candidate row carries. `source` is here because a saved
+# job requires it (schemas.SavedJobIn) — a result the user can't save is a
+# result that 422s.
 _ROW_FIELDS = (
+    "source",
     "external_id",
     "url",
     "title",
@@ -182,13 +189,18 @@ async def fetch_candidates(
     when a query returns exactly `limit` rows, since that's the only signal
     that the cut is starting to bind.
 
+    Only the `_ROW_FIELDS` columns are selected, not whole `Job` entities:
+    `description` alone is ~5 MB across an unfiltered candidate set, and every
+    byte of it was being hydrated and then dropped.
+
     The hard-filter comparisons in `_matches_or_unknown` are case-insensitive
     (`func.lower(...)`), which also means they can't use ix_jobs_role_family
     or ix_jobs_location_city — see that function's docstring for why that
     tradeoff is accepted rather than worked around with a new index.
     """
+    columns = [getattr(Job, f) for f in _ROW_FIELDS]
     query = (
-        select(Job, Company.name, Company.industry)
+        select(*columns, Company.name, Company.industry)
         .join(Company, Job.company_id == Company.id)
         .where(
             Job.is_open.is_(True),
@@ -217,10 +229,6 @@ async def fetch_candidates(
             limit,
         )
     return [
-        {
-            **{f: getattr(job, f) for f in _ROW_FIELDS},
-            "company": name,
-            "industry": industry,
-        }
-        for job, name, industry in rows
+        {**dict(zip(_ROW_FIELDS, job)), "company": name, "industry": industry}
+        for *job, name, industry in rows
     ]
