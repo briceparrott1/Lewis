@@ -8,7 +8,7 @@ it("renders job title/company and fires onSave", async () => {
   render(
     <CompactJobRow
       onSave={onSave}
-      job={{ source: "ashby", company: "Ramp", title: "FDE", location: "SF", url: "https://x" }}
+      job={{ source: "greenhouse", company: "Ramp", title: "FDE", location: "San Francisco", url: "https://x" }}
     />,
   );
   expect(screen.getByText("FDE")).toBeInTheDocument();

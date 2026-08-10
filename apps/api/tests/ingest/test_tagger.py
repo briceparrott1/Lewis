@@ -1,0 +1,390 @@
+from datetime import UTC, datetime
+
+from sqlalchemy import select
+
+from lewis_api.agent.taxonomy import TAXONOMY_VERSION
+from lewis_api.db.models import Company, Job
+from lewis_api.ingest import tagger
+
+
+class FakeLLM:
+    """Returns one facet payload per job in the batch, echoing external_id."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def structured(self, system, user, tool_name, schema):
+        self.calls += 1
+        import json
+
+        ids = [j["external_id"] for j in json.loads(user.split("Jobs:\n", 1)[1])]
+        return {
+            "tags": [
+                {
+                    "external_id": i,
+                    "role_family": "backend_engineering",
+                    "seniority": "senior",
+                    "work_mode": "remote",
+                    "employment_type": "full_time",
+                    "skill_tags": ["go", "postgres"],
+                    "comp_min": 180000,
+                }
+                for i in ids
+            ]
+        }
+
+
+async def _seed_jobs(db_session, n: int, *, company_name: str = "Acme"):
+    company = Company(
+        name=company_name,
+        source="greenhouse",
+        board_token=company_name.lower(),
+        industry="devtools",
+    )
+    db_session.add(company)
+    await db_session.flush()
+    now = datetime.now(UTC)
+    jobs = []
+    for i in range(n):
+        job = Job(
+            company_id=company.id,
+            source="greenhouse",
+            external_id=str(i),
+            url=f"https://x.com/{company_name}/{i}",
+            title="Backend Engineer",
+            description="Go.",
+            first_seen_at=now,
+            last_seen_at=now,
+        )
+        db_session.add(job)
+        jobs.append(job)
+    await db_session.commit()
+    return jobs
+
+
+async def test_tag_untagged_writes_facets_and_version(db_session):
+    await _seed_jobs(db_session, 3)
+    tagged = await tagger.tag_untagged(db_session, FakeLLM(), batch_size=20)
+    assert tagged == 3
+
+    jobs = (await db_session.scalars(select(Job))).all()
+    for job in jobs:
+        assert job.role_family == "backend_engineering"
+        assert job.skill_tags == ["go", "postgres"]
+        assert job.facets["comp_min"] == 180000
+        assert job.taxonomy_version == TAXONOMY_VERSION
+        assert job.tagged_at is not None
+
+
+async def test_tag_untagged_batches_by_batch_size(db_session):
+    await _seed_jobs(db_session, 5)
+    llm = FakeLLM()
+    await tagger.tag_untagged(db_session, llm, batch_size=2)
+    assert llm.calls == 3  # 2 + 2 + 1
+
+
+async def test_already_tagged_jobs_are_skipped(db_session):
+    await _seed_jobs(db_session, 2)
+    await tagger.tag_untagged(db_session, FakeLLM(), batch_size=20)
+    llm = FakeLLM()
+    assert await tagger.tag_untagged(db_session, llm, batch_size=20) == 0
+    assert llm.calls == 0
+
+
+async def test_out_of_vocabulary_values_are_rejected_not_written(db_session):
+    await _seed_jobs(db_session, 1)
+
+    class BadLLM:
+        async def structured(self, system, user, tool_name, schema):
+            return {
+                "tags": [
+                    {
+                        "external_id": "0",
+                        "role_family": "wizardry",  # not in the taxonomy
+                        "seniority": "senior",
+                        "work_mode": "remote",
+                        "employment_type": "full_time",
+                        "skill_tags": ["go", "telepathy"],
+                    }
+                ]
+            }
+
+    await tagger.tag_untagged(db_session, BadLLM(), batch_size=20)
+    job = (await db_session.scalars(select(Job))).one()
+    assert job.role_family == "unknown"
+    assert job.skill_tags == ["go"]  # unknown skill dropped
+
+
+async def test_apply_tags_scoped_to_batch_ignores_cross_company_external_id_clash(
+    db_session,
+):
+    """external_id is only unique per board. Two companies can each post a job
+    with external_id "1" — a tag produced for one must never land on the
+    other, even though a naive external_id lookup would find both."""
+    now = datetime.now(UTC)
+
+    def _job(company, external_id):
+        return Job(
+            company_id=company.id,
+            source="greenhouse",
+            external_id=external_id,
+            url=f"https://x.com/{company.name}/{external_id}",
+            title="Backend Engineer",
+            description="Go.",
+            first_seen_at=now,
+            last_seen_at=now,
+        )
+
+    company_a = Company(
+        name="Acme", source="greenhouse", board_token="acme", industry="devtools"
+    )
+    company_b = Company(
+        name="Globex", source="greenhouse", board_token="globex", industry="devtools"
+    )
+    db_session.add_all([company_a, company_b])
+    await db_session.flush()
+    job_a = _job(company_a, "1")
+    job_b = _job(company_b, "1")
+    db_session.add_all([job_a, job_b])
+    await db_session.commit()
+
+    tags = [
+        {
+            "external_id": "1",
+            "role_family": "backend_engineering",
+            "seniority": "senior",
+            "work_mode": "remote",
+            "employment_type": "full_time",
+            "skill_tags": ["go"],
+        }
+    ]
+
+    count = await tagger.apply_tags(db_session, [job_a], tags)
+    assert count == 1
+
+    await db_session.refresh(job_a)
+    await db_session.refresh(job_b)
+    assert job_a.role_family == "backend_engineering"
+    assert job_a.taxonomy_version == TAXONOMY_VERSION
+    assert job_b.role_family is None
+    assert job_b.taxonomy_version is None
+
+
+async def test_malformed_skill_tags_shape_does_not_abort_later_batches(db_session):
+    """Regression for an empirically observed bug: a non-list `skill_tags`
+    (e.g. an int) made `_clean` raise TypeError, which propagated out of the
+    unguarded `apply_tags` call and aborted every batch after it — 4 jobs
+    across 2 batches of 2, first batch malformed, left all 4 untagged and
+    only 1 LLM call made. `skill_tags` must degrade to [] instead, and even
+    a batch that does raise must not stop the ones after it."""
+    await _seed_jobs(db_session, 4)
+
+    class PartiallyMalformedLLM:
+        def __init__(self):
+            self.calls = 0
+
+        async def structured(self, system, user, tool_name, schema):
+            self.calls += 1
+            import json
+
+            ids = [j["external_id"] for j in json.loads(user.split("Jobs:\n", 1)[1])]
+            bad_shape = self.calls == 1  # first batch only
+            return {
+                "tags": [
+                    {
+                        "external_id": i,
+                        "role_family": "backend_engineering",
+                        "seniority": "senior",
+                        "work_mode": "remote",
+                        "employment_type": "full_time",
+                        "skill_tags": 999 if bad_shape else ["go"],
+                    }
+                    for i in ids
+                ]
+            }
+
+    llm = PartiallyMalformedLLM()
+    tagged = await tagger.tag_untagged(db_session, llm, batch_size=2)
+
+    assert llm.calls == 2
+    assert tagged == 4
+
+    jobs = (await db_session.scalars(select(Job).order_by(Job.external_id))).all()
+    assert [j.taxonomy_version for j in jobs] == [TAXONOMY_VERSION] * 4
+    # The malformed batch's jobs (external_id "0", "1") degrade to no skills
+    # rather than crash; the well-formed batch's jobs get their real skills.
+    assert jobs[0].skill_tags == []
+    assert jobs[1].skill_tags == []
+    assert jobs[2].skill_tags == ["go"]
+    assert jobs[3].skill_tags == ["go"]
+
+
+async def test_apply_tags_exception_does_not_abort_later_batches(db_session):
+    """Even a batch whose tag data raises for a reason `_clean` doesn't
+    specifically guard against (here: an unhashable `role_family`) must not
+    prevent later batches from being tagged, and must not leave partial,
+    uncommitted mutations to leak into the next batch's commit."""
+    await _seed_jobs(db_session, 4)
+
+    class FirstBatchRaisesLLM:
+        def __init__(self):
+            self.calls = 0
+
+        async def structured(self, system, user, tool_name, schema):
+            self.calls += 1
+            import json
+
+            ids = [j["external_id"] for j in json.loads(user.split("Jobs:\n", 1)[1])]
+            if self.calls == 1:
+                role_family = ["not", "hashable"]  # crashes `value in allowed`
+            else:
+                role_family = "backend_engineering"
+            return {
+                "tags": [
+                    {
+                        "external_id": i,
+                        "role_family": role_family,
+                        "seniority": "senior",
+                        "work_mode": "remote",
+                        "employment_type": "full_time",
+                        "skill_tags": ["go"],
+                    }
+                    for i in ids
+                ]
+            }
+
+    llm = FirstBatchRaisesLLM()
+    tagged = await tagger.tag_untagged(db_session, llm, batch_size=2)
+
+    assert llm.calls == 2
+    assert tagged == 2  # only the second batch's 2 jobs
+
+    jobs = (await db_session.scalars(select(Job).order_by(Job.external_id))).all()
+    assert jobs[0].taxonomy_version is None
+    assert jobs[1].taxonomy_version is None
+    assert jobs[2].taxonomy_version == TAXONOMY_VERSION
+    assert jobs[3].taxonomy_version == TAXONOMY_VERSION
+
+
+async def test_same_external_id_across_companies_is_split_across_batches(db_session):
+    """Two companies each posting under external_id "1" must not collide
+    within a single LLM call — `tag_untagged` must partition them into
+    separate batches so both get tagged correctly on the same run, rather
+    than being dropped as ambiguous and retried (and re-billed) forever."""
+    now = datetime.now(UTC)
+    company_a = Company(
+        name="Acme", source="greenhouse", board_token="acme", industry="devtools"
+    )
+    company_b = Company(
+        name="Globex", source="greenhouse", board_token="globex", industry="devtools"
+    )
+    db_session.add_all([company_a, company_b])
+    await db_session.flush()
+    job_a = Job(
+        company_id=company_a.id,
+        source="greenhouse",
+        external_id="1",
+        url="https://x.com/acme/1",
+        title="Backend Engineer",
+        description="Go.",
+        first_seen_at=now,
+        last_seen_at=now,
+    )
+    job_b = Job(
+        company_id=company_b.id,
+        source="greenhouse",
+        external_id="1",
+        url="https://x.com/globex/1",
+        title="Backend Engineer",
+        description="Go.",
+        first_seen_at=now,
+        last_seen_at=now,
+    )
+    db_session.add_all([job_a, job_b])
+    await db_session.commit()
+
+    llm = FakeLLM()
+    tagged = await tagger.tag_untagged(db_session, llm, batch_size=20)
+
+    assert llm.calls == 2  # partitioned, not sent together
+    assert tagged == 2
+
+    await db_session.refresh(job_a)
+    await db_session.refresh(job_b)
+    assert job_a.taxonomy_version == TAXONOMY_VERSION
+    assert job_a.role_family == "backend_engineering"
+    assert job_b.taxonomy_version == TAXONOMY_VERSION
+    assert job_b.role_family == "backend_engineering"
+
+
+async def test_db_error_in_one_batch_does_not_drop_or_poison_the_next(db_session):
+    """A genuine Postgres error partway through a run (not just a bad LLM
+    payload) must not silently swallow a later, perfectly good batch, and
+    must not leave the session unusable afterwards — Task 5's pipeline keeps
+    querying this same session once tag_untagged returns.
+
+    Forces a real DB error inside the first batch's `apply_tags` commit by
+    having the LLM's first response also stage a `Job` insert that violates
+    the `url` UNIQUE constraint. (Staging it before `tag_untagged` starts
+    doesn't work: SQLAlchemy's autoflush would trigger the same error on
+    `tag_untagged`'s very first, unrelated query, before any batch — and
+    any try/except — is even reached. Injecting it via the first LLM call
+    lands it exactly where a real mid-run DB failure would: inside the
+    first batch's own commit.)
+    """
+    seeded = await _seed_jobs(db_session, 4)  # batch_size=2 below -> 2 batches
+
+    conflicting = Job(
+        company_id=seeded[0].company_id,
+        source="greenhouse",
+        external_id="conflict",
+        url=seeded[0].url,  # duplicates an existing unique url
+        title="Duplicate",
+        first_seen_at=datetime.now(UTC),
+        last_seen_at=datetime.now(UTC),
+    )
+
+    class ConflictInjectingLLM:
+        """Behaves like FakeLLM, but its first response also sneaks a
+        UNIQUE-violating insert into the session — simulating some
+        unrelated write landing in the same session right as the first
+        batch's commit happens."""
+
+        def __init__(self):
+            self.calls = 0
+
+        async def structured(self, system, user, tool_name, schema):
+            self.calls += 1
+            import json
+
+            if self.calls == 1:
+                db_session.add(conflicting)
+            ids = [j["external_id"] for j in json.loads(user.split("Jobs:\n", 1)[1])]
+            return {
+                "tags": [
+                    {
+                        "external_id": i,
+                        "role_family": "backend_engineering",
+                        "seniority": "senior",
+                        "work_mode": "remote",
+                        "employment_type": "full_time",
+                        "skill_tags": ["go"],
+                    }
+                    for i in ids
+                ]
+            }
+
+    llm = ConflictInjectingLLM()
+    tagged = await tagger.tag_untagged(db_session, llm, batch_size=2)
+
+    assert llm.calls == 2  # both batches were sent to the LLM regardless
+    assert tagged == 2  # only the batch whose commit didn't collide
+
+    # The session must still be usable for a query after tag_untagged
+    # returns, and exactly one batch's worth of jobs actually got tagged.
+    jobs = (
+        await db_session.scalars(select(Job).where(Job.external_id != "conflict"))
+    ).all()
+    assert len(jobs) == 4
+    tagged_jobs = [j for j in jobs if j.taxonomy_version == TAXONOMY_VERSION]
+    assert len(tagged_jobs) == 2

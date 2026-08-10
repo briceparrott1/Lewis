@@ -74,8 +74,8 @@ describe("Chat", () => {
         onEvent({
           type: "result",
           job: {
-            source: "ashby", company: "Ramp", title: "FDE", location: "SF",
-            url: "https://x", score: 90, reason: "great",
+            source: "greenhouse", company: "Ramp", title: "FDE", location: "San Francisco",
+            url: "https://x", score: 9.5, reason: "Matches on role, location.",
           },
         });
         onEvent({ type: "done", count: 1 });
@@ -85,6 +85,40 @@ describe("Chat", () => {
     await sendMessage("FDE in SF");
     expect(await screen.findByText("Hey Brice, I found 1 great match.")).toBeInTheDocument();
     expect(screen.getByText("FDE")).toBeInTheDocument();
+    // The location comes off the result event, not a lookup — it rendered
+    // blank for the whole branch because the backend was sending
+    // `location_city` and this row reads `location`.
+    expect(screen.getByText(/San Francisco/)).toBeInTheDocument();
+  });
+
+  it("posts a result to /api/jobs with the fields SavedJobIn requires", async () => {
+    vi.mocked(streamChat).mockImplementation(
+      async (_body: unknown, onEvent: (e: ChatEvent) => void) => {
+        onEvent({
+          type: "result",
+          job: {
+            source: "greenhouse", company: "Ramp", title: "FDE", location: "San Francisco",
+            url: "https://x", score: 9.5, reason: "Matches on role, location.",
+          },
+        });
+        onEvent({ type: "done", count: 1 });
+      },
+    );
+    renderChat();
+    await sendMessage("FDE in SF");
+    await userEvent.click(await screen.findByRole("button", { name: /save/i }));
+
+    const post = vi.mocked(fetch).mock.calls.find(
+      ([, init]) => (init as RequestInit | undefined)?.method === "POST",
+    );
+    expect(post).toBeDefined();
+    expect(post![0]).toContain("/api/jobs");
+    const body = JSON.parse((post![1] as RequestInit).body as string);
+    // Every one of these 422'd or rendered blank at some point on this branch.
+    expect(body.source).toBe("greenhouse");
+    expect(body.location).toBe("San Francisco");
+    expect(body.score).toBe(9.5);
+    expect(body.reason).toBe("Matches on role, location.");
   });
 
   it("does not also show the synthesized fallback count when a real narrative arrived", async () => {
@@ -94,8 +128,8 @@ describe("Chat", () => {
         onEvent({
           type: "result",
           job: {
-            source: "ashby", company: "Ramp", title: "FDE", location: "SF",
-            url: "https://x", score: 90, reason: "great",
+            source: "greenhouse", company: "Ramp", title: "FDE", location: "San Francisco",
+            url: "https://x", score: 9.5, reason: "Matches on role, location.",
           },
         });
         onEvent({ type: "done", count: 1 });
@@ -191,8 +225,8 @@ describe("Chat", () => {
         onEvent({
           type: "result",
           job: {
-            source: "ashby", company: "Ramp", title: "FDE", location: "SF",
-            url: "https://x", score: 90, reason: "great",
+            source: "greenhouse", company: "Ramp", title: "FDE", location: "San Francisco",
+            url: "https://x", score: 9.5, reason: "Matches on role, location.",
           },
         });
         onEvent({ type: "done", count: 1 });

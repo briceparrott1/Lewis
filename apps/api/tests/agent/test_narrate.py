@@ -1,97 +1,78 @@
-import pytest
+from lewis_api.agent.narrate import (
+    _compact,
+    fallback_text,
+    reason_text,
+    stream_job_explanation,
+    stream_narrative_results,
+)
 
-from lewis_api.agent.narrate import fallback_text, stream_narrative_results
-
-RANKED = [
-    {
-        "external_id": "1",
-        "title": "FDE",
-        "company": "Ramp",
-        "location": "SF",
-        "score": 92,
-        "reason": "Matches your backend + customer-facing experience",
+RESULT = {
+    "title": "ML Engineer",
+    "company": "Acme",
+    "location_city": "San Francisco",
+    "score": 9.5,
+    "reason_facets": ["role_family", "skill_tags"],
+    "match_record": {
+        "role_family": {"verdict": "matched", "contribution": 5.0},
+        "work_mode": {"verdict": "unknown", "contribution": -0.5},
     },
-    {
-        "external_id": "2",
-        "title": "Support Engineer",
-        "company": "GitLab",
-        "location": "Remote",
-        "score": 61,
-        "reason": "Lower seniority but remote-friendly",
-    },
-]
+}
 
 
 class FakeLLM:
-    def __init__(self, chunks=None, raise_exc=None):
-        self.chunks = chunks or []
-        self.raise_exc = raise_exc
-        self.calls = []
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.last_user = None
 
     async def stream(self, system, user):
-        self.calls.append((system, user))
-        if self.raise_exc:
-            raise self.raise_exc
-        for c in self.chunks:
-            yield c
+        self.last_user = user
+        for chunk in self.chunks:
+            yield chunk
 
 
-@pytest.mark.asyncio
-async def test_stream_narrative_yields_chunks_with_context():
-    llm = FakeLLM(chunks=["Hey Brice, ", "I found 2 roles..."])
-    chunks = [
-        c
-        async for c in stream_narrative_results(
-            RANKED, {"role_keywords": ["fde"]}, "resume text", "Brice", llm
-        )
-    ]
-    assert chunks == ["Hey Brice, ", "I found 2 roles..."]
-    assert len(llm.calls) == 1
-    _, user = llm.calls[0]
-    assert "Brice" in user
-    assert "FDE" in user
-    assert "Ramp" in user
+def test_reason_text_names_only_matched_facets():
+    assert reason_text(RESULT) == "Matches on role."
+    # Never invents a fit the record doesn't have.
+    assert "work mode" not in reason_text(RESULT)
 
 
-@pytest.mark.asyncio
-async def test_stream_narrative_skips_llm_call_when_no_results():
-    llm = FakeLLM(chunks=["should not be used"])
-    chunks = [
-        c
-        async for c in stream_narrative_results(
-            [], {"role_keywords": ["fde"]}, "resume text", "Brice", llm
-        )
-    ]
-    assert chunks == [
-        (
-            "I didn't find any roles matching that this time — try broadening your "
-            "criteria (location, seniority, or role type) and I'll take another look."
-        )
-    ]
-    assert llm.calls == []
+def test_reason_text_falls_back_when_nothing_matched():
+    assert reason_text({"match_record": {}}).startswith("The closest fit")
+    assert reason_text({}).startswith("The closest fit")
 
 
-@pytest.mark.asyncio
-async def test_stream_narrative_raises_on_llm_error():
-    llm = FakeLLM(raise_exc=RuntimeError("boom"))
-    with pytest.raises(RuntimeError):
-        async for _ in stream_narrative_results(
-            RANKED, {"role_keywords": ["fde"]}, "resume text", "Brice", llm
-        ):
-            pass
+def test_compact_exposes_verdicts_not_an_llm_authored_reason():
+    compact = _compact([RESULT])[0]
+    assert compact["matched"] == ["role_family"]
+    assert compact["unknown"] == ["work_mode"]
+    assert "reason" not in compact
 
 
-@pytest.mark.asyncio
-async def test_stream_narrative_uses_generic_greeting_when_no_name():
-    llm = FakeLLM(chunks=["Hi there, found some roles."])
-    chunks = [
-        c async for c in stream_narrative_results(RANKED, {}, "resume", None, llm)
-    ]
-    assert chunks == ["Hi there, found some roles."]
-    _, user = llm.calls[0]
-    assert "there" in user
+async def test_narrative_prompt_carries_the_match_record():
+    llm = FakeLLM(["Found ", "one."])
+    chunks = [c async for c in stream_narrative_results([RESULT], {}, "Brice", llm)]
+    assert "".join(chunks) == "Found one."
+    assert "role_family" in llm.last_user
+    assert "Brice" in llm.last_user
 
 
-def test_fallback_text():
+async def test_empty_results_yield_the_no_results_message():
+    llm = FakeLLM(["unused"])
+    chunks = [c async for c in stream_narrative_results([], {}, None, llm)]
+    assert "didn't find" in "".join(chunks)
+
+
+async def test_explanation_streams_from_a_single_job_record():
+    llm = FakeLLM(["Because ", "it matched."])
+    chunks = [c async for c in stream_job_explanation(RESULT, llm)]
+    assert "".join(chunks) == "Because it matched."
+    assert "ML Engineer" in llm.last_user
+    # The verdicts must reach the prompt — that's what makes the explanation
+    # auditable rather than invented.
+    assert "role_family" in llm.last_user
+    assert "work_mode" in llm.last_user
+
+
+def test_fallback_text_pluralizes():
     assert fallback_text(1) == "I found 1 job matching your search."
-    assert fallback_text(2) == "I found 2 jobs matching your search."
+    assert fallback_text(3) == "I found 3 jobs matching your search."

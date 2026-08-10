@@ -22,13 +22,13 @@ describe("Saved", () => {
         JSON.stringify([
           {
             id: "j1",
-            source: "ashby",
+            source: "greenhouse",
             company: "Ramp",
             title: "FDE",
-            location: "SF",
+            location: "San Francisco",
             url: "https://x",
-            score: 90,
-            reason: "great",
+            score: 9.5,
+            reason: "Matches on role, location.",
             saved_at: "2026-08-06T00:00:00Z",
           },
         ]),

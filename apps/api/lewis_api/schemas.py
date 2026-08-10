@@ -44,12 +44,18 @@ class ChatIn(BaseModel):
 
 
 class SavedJobIn(BaseModel):
+    """What the SPA POSTs back from a chat result (see graph._for_client).
+
+    `score` is a float: the deterministic matcher emits small, sometimes
+    negative sums (9.5, -1.25), not the 0-100 integer the old LLM ranker did.
+    """
+
     source: str
     company: str
     title: str
     location: str | None = None
     url: str
-    score: int | None = None
+    score: float | None = None
     reason: str | None = None
     raw: dict = {}
 
@@ -61,7 +67,7 @@ class SavedJobOut(BaseModel):
     title: str
     location: str | None
     url: str
-    score: int | None
+    score: float | None
     reason: str | None
     saved_at: datetime
 
