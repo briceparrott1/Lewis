@@ -1,5 +1,5 @@
 from lewis_api.agent.seniority import classify_relationship
-from lewis_api.agent.state import RankedJob, StructuredPrefs
+from lewis_api.agent.state import RankedJob
 
 COMPANY_CAP = 2
 ADJACENT_TIER_CAP = 3
@@ -8,7 +8,7 @@ INDUSTRY_CAP = 3
 
 def select_results(
     ranked: list[RankedJob],
-    prefs: StructuredPrefs,
+    user_seniority: list,
     max_results: int,
 ) -> list[RankedJob]:
     """Greedily build the final results, honoring the per-company cap, the
@@ -16,8 +16,10 @@ def select_results(
     already be sorted by score descending and hard-excluded via
     seniority.filter_by_seniority. An "unknown" industry (unset in the seed
     data) is unrestricted, mirroring how seniority.py treats "unknown".
+
+    `user_seniority` is the user's stated level(s) — every one of them, so the
+    adjacent-tier cap can't shift with the order they were listed in.
     """
-    user_seniority = prefs.get("seniority")
     selected: list[RankedJob] = []
     company_counts: dict[str, int] = {}
     industry_counts: dict[str, int] = {}

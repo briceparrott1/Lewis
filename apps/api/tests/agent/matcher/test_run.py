@@ -55,6 +55,55 @@ def test_max_results_is_honored():
     assert len(match(JOBS, prefs, {}, max_results=1)) == 1
 
 
+def _ladder_jobs():
+    """One job per rung, distinct company and unknown industry, so only the
+    seniority rules can remove anything (the diversity caps stay out of it)."""
+    return [
+        {
+            **JOBS[0],
+            "external_id": s,
+            "url": f"u-{s}",
+            "company": s,
+            "industry": "unknown",
+            "seniority": s,
+        }
+        for s in ("intern", "new_grad", "mid", "senior", "staff")
+    ]
+
+
+def test_soft_seniority_preference_never_excludes():
+    """The design rule: soft preferences move the score, never thin results."""
+    prefs = {"seniority": {"values": ["senior"], "strength": "soft"}}
+    out = match(_ladder_jobs(), prefs, {}, max_results=10)
+    assert {j["seniority"] for j in out} == {
+        "intern",
+        "new_grad",
+        "mid",
+        "senior",
+        "staff",
+    }
+
+
+def test_hard_seniority_preference_still_excludes():
+    prefs = {"seniority": {"values": ["senior"], "strength": "hard"}}
+    out = match(_ladder_jobs(), prefs, {}, max_results=10)
+    assert {j["seniority"] for j in out} == {"senior"}
+
+
+def test_multi_value_seniority_is_order_independent():
+    """The same preference, listed in either order, is the same preference —
+    results must not depend on which value the classifier happened to emit
+    first."""
+    jobs = _ladder_jobs()
+    forward = {"seniority": {"values": ["new_grad", "senior"], "strength": "hard"}}
+    reverse = {"seniority": {"values": ["senior", "new_grad"], "strength": "hard"}}
+    ids = [j["external_id"] for j in match(jobs, forward, {}, max_results=10)]
+    assert ids == [j["external_id"] for j in match(jobs, reverse, {}, max_results=10)]
+    # Every stated rung is honored, not just the first one. (`mid`/`staff` are
+    # dropped by passes_hard as known mismatches, not by the ladder.)
+    assert set(ids) == {"new_grad", "senior"}
+
+
 def test_company_diversity_cap_still_applies():
     jobs = [
         {**JOBS[0], "external_id": str(i), "url": f"u{i}", "company": "A"}

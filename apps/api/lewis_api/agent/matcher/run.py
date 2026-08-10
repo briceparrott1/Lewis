@@ -1,16 +1,9 @@
 """Filter → score → cap. The whole matcher, in one readable pass."""
 
+from lewis_api.agent import prefs_model
 from lewis_api.agent.matcher.score import passes_hard, score_job
 from lewis_api.agent.select_results import select_results
 from lewis_api.agent.seniority import filter_by_seniority
-
-
-def _flatten_prefs_for_caps(prefs: dict) -> dict:
-    """select_results/seniority still read the flat legacy shape."""
-    from lewis_api.agent import prefs_model
-
-    values, _ = prefs_model.get(prefs, "seniority")
-    return {"seniority": values[0] if values else None}
 
 
 def match(
@@ -37,6 +30,10 @@ def match(
         )
 
     scored.sort(key=lambda j: (-j["score"], j["url"]))
-    legacy_prefs = _flatten_prefs_for_caps(prefs)
-    eligible = filter_by_seniority(scored, legacy_prefs)
-    return select_results(eligible, legacy_prefs, max_results)
+    # Seniority is the one facet with a ladder-aware exclusion, and only a HARD
+    # preference may exclude — a soft one has already moved the score and must
+    # not thin the results too. The diversity caps read the levels either way;
+    # they cap, they don't exclude, so a soft preference is safe there.
+    levels, strength = prefs_model.get(prefs, "seniority")
+    eligible = filter_by_seniority(scored, levels) if strength == "hard" else scored
+    return select_results(eligible, levels, max_results)
