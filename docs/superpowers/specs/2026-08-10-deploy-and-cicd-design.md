@@ -48,21 +48,21 @@ systems seams it creates, with that tradeoff understood and accepted.
 ## Architecture
 
 ```
-                    browser
-                   /        \
-          html, js/          \ fetch + sse, cookies
-                 /            \
-        lewis.app          api.lewis.app
-     (vercel, static)    (railway, fastapi × n)
-                              /        \
-                         sql /          \ llm calls
-                            /            \
-                     postgres          anthropic api
-                (railway, same region)   (external)
+                        browser
+                       /       \
+              html, js/         \ fetch + sse, cookies
+                     /           \
+      talkwithlewis.com       api.talkwithlewis.com
+       (vercel, static)      (railway, fastapi × n)
+                                /       \
+                           sql /         \ llm calls
+                              /           \
+                       postgres         anthropic api
+                 (railway, same region)    (external)
 ```
 
-Two origins, **one registrable domain**. This is load-bearing: `lewis.app` and
-`api.lewis.app` share an eTLD+1, so requests between them are cross-origin but
+Two origins, **one registrable domain**. This is load-bearing: `talkwithlewis.com` and
+`api.talkwithlewis.com` share an eTLD+1, so requests between them are cross-origin but
 **same-site**. Consequences:
 
 - `SameSite=Lax` cookies keep working. No `SameSite=None`, no third-party cookie
@@ -74,19 +74,13 @@ Deploying to `*.vercel.app` + `*.up.railway.app` would be genuinely cross-site �
 are on the Public Suffix List — and would break cookie auth in a browser-dependent way.
 **A custom domain is a prerequisite, not a polish step.**
 
-> **`lewis.app` is a placeholder.** The domain has not been purchased yet. Every
-> occurrence in this document — `lewis.app`, `api.lewis.app`, `.lewis.app` — stands for
-> whatever domain is actually registered, and the implementation must not hardcode this
-> one. Registering the domain is task zero; nothing else in the CD half can be verified
-> without it.
+**The domain is registered: `talkwithlewis.com`.** Being a `.com` it is not
+HSTS-preloaded, so the hostname remains usable over plain HTTP if that is ever needed —
+one fewer one-way door than a `.dev` or `.app` would have been.
 
-### Domain criteria
-
-- Any normal registrable domain; nothing on the Public Suffix List.
-- Registrar with free DNS management supporting `CNAME`, `A`/`AAAA`, `CAA`.
-- Wildcard DNS support, for per-PR preview subdomains later.
-- Avoid `.dev` / `.app` if the hostname will ever need plain HTTP — both are
-  HSTS-preloaded. Not a problem when developing on `localhost`, but it is a one-way door.
+The domain appears in configuration only, never in source: the API learns its allowed
+origin from `CORS_ORIGINS` and the SPA learns its API host from `VITE_API_URL`. Nothing
+in the codebase should hardcode it.
 
 ---
 
@@ -141,7 +135,7 @@ than by autodetect: **Root Directory `apps/api`**, **Builder `Dockerfile`**, **D
 Path `Dockerfile`**. The root directory sets the build context, which
 `apps/api/Dockerfile` depends on (`COPY pyproject.toml uv.lock ./`, `COPY . .`), and it
 scopes rebuilds so frontend-only commits do not redeploy the API.
-Health check `/api/health`. Custom domain `api.lewis.app`. Postgres as a database
+Health check `/api/health`. Custom domain `api.talkwithlewis.com`. Postgres as a database
 service in the **same project and region**, reached over the private network so queries
 do not incur egress.
 
@@ -165,15 +159,15 @@ command `pnpm --filter lewis-web build`, output directory `apps/web/dist`. A
 `vercel.json` supplies the SPA fallback rewrite, taking over the job
 [`main.py:51-53`](../../../apps/api/lewis_api/main.py) does today.
 
-**DNS.** Apex `lewis.app` → Vercel; `www` → redirect to apex; `api.lewis.app` → CNAME to
+**DNS.** Apex `talkwithlewis.com` → Vercel; `www` → redirect to apex; `api.talkwithlewis.com` → CNAME to
 the Railway service hostname. Both platforms provision Let's Encrypt certificates once
 records resolve.
 
 **Preview deploys are knowingly limited.** Vercel previews get `*.vercel.app`
-hostnames, which are cross-*site* from `lewis.app`: they will not receive the auth
+hostnames, which are cross-*site* from `talkwithlewis.com`: they will not receive the auth
 cookie, and CORS will reject them against the production API. Previews verify build and
 layout only — **authenticated flows will not work in a preview**. The upgrade path is
-Vercel custom preview domains (wildcard subdomains under `lewis.app`), which makes
+Vercel custom preview domains (wildcard subdomains under `talkwithlewis.com`), which makes
 previews same-site.
 
 ---
@@ -182,10 +176,11 @@ previews same-site.
 
 New settings in [`config.py`](../../../apps/api/lewis_api/config.py):
 
-- `cookie_domain: str | None = None`
+No `cookie_domain` setting is added. The session cookie stays **host-only**, scoped to
+`api.<domain>` by the absence of a `Domain` attribute — see Decisions.
 - `cors_origins: list[str] = []` — parsed from a **comma-separated** env value via a
   validator. `pydantic-settings` parses `list[str]` from the environment as JSON by
-  default, which fails confusingly on `CORS_ORIGINS=https://lewis.app`. The empty default
+  default, which fails confusingly on `CORS_ORIGINS=https://talkwithlewis.com`. The empty default
   is correct for local development: the Vite proxy keeps the dev loop same-origin, so no
   CORS is involved and no local configuration is needed.
 - a `database_url` validator normalizing a bare `postgresql://` scheme to
@@ -193,8 +188,8 @@ New settings in [`config.py`](../../../apps/api/lewis_api/config.py):
 
 | Where | Variables |
 |---|---|
-| Railway (API) | `DATABASE_URL` (referenced from the Postgres service, internal), `JWT_SECRET` (freshly generated), `ANTHROPIC_API_KEY`, `COOKIE_SECURE=true`, `COOKIE_DOMAIN=.lewis.app`, `CORS_ORIGINS=https://lewis.app`, `AGENT_MODEL`, optional `LANGFUSE_*` |
-| Vercel (SPA) | `VITE_API_URL=https://api.lewis.app`, production scope only |
+| Railway (API) | `DATABASE_URL` (referenced from the Postgres service, internal), `JWT_SECRET` (freshly generated), `ANTHROPIC_API_KEY`, `COOKIE_SECURE=true`, `CORS_ORIGINS=https://talkwithlewis.com`, `MAX_RESULTS`, `AGENT_MODEL`, optional `LANGFUSE_*` |
+| Vercel (SPA) | `VITE_API_URL=https://api.talkwithlewis.com`, production scope only |
 | GitHub | none |
 
 `JWT_SECRET` in production must be newly generated, not the local development value.
@@ -205,13 +200,19 @@ New settings in [`config.py`](../../../apps/api/lewis_api/config.py):
 
 **Backend**
 
-1. [`config.py`](../../../apps/api/lewis_api/config.py) — add `cookie_domain`,
-   `cors_origins`, and the `database_url` normalizer.
+1. [`config.py`](../../../apps/api/lewis_api/config.py) — add `cors_origins` and the
+   `database_url` normalizer. Also reconcile `max_results`: the code default is `7` while
+   [`.env.example`](../../../.env.example) says `6`, so local and production silently
+   disagree. Pick one and make both sources match.
 2. [`main.py`](../../../apps/api/lewis_api/main.py) — add `CORSMiddleware` with
    `allow_credentials=True` and explicit origins (no wildcard, which is incompatible with
    credentials). Delete the `_DIST` mount and SPA catch-all at lines 45–53.
-3. [`auth/routes.py:22`](../../../apps/api/lewis_api/auth/routes.py) — `_set_cookie`
-   passes `domain=settings.cookie_domain`.
+3. [`auth/routes.py:22`](../../../apps/api/lewis_api/auth/routes.py) — **no change.**
+   `_set_cookie` deliberately sets no `domain`; see Decisions.
+3b. [`.env.example`](../../../.env.example) — add `CORS_ORIGINS`, drop
+   `TEST_DATABASE_URL` (it belongs in test config, not an app env template). Railway and
+   similar platforms prefill their variable editors from this file, so it doubles as the
+   deployment checklist and should not advertise variables production must not have.
 4. **Consolidate to one Dockerfile.** Delete the root
    [`Dockerfile`](../../../Dockerfile) and keep
    [`apps/api/Dockerfile`](../../../apps/api/Dockerfile) as the single image definition,
@@ -252,7 +253,7 @@ dev loop.
 **Tests**
 
 - CORS preflight accepted from an allowed origin, rejected otherwise.
-- Cookie carries `Domain` when `cookie_domain` is configured, and omits it when not.
+- The session cookie is set with **no** `Domain` attribute, so it stays host-only.
 - `database_url` normalization, both the bare and already-prefixed forms.
 - Frontend base-URL resolution with and without `VITE_API_URL`.
 - Delete [`test_spa.py`](../../../apps/api/tests/test_spa.py). Once the static mount is
@@ -266,6 +267,14 @@ dev loop.
 1. **One domain, two subdomains — not two platform hostnames.** The same-site property
    is the entire reason cookie auth survives the split. Without it, auth breaks
    differently in every browser.
+1b. **The session cookie stays host-only — no `Domain` attribute, and no
+   `cookie_domain` setting.** Cookies are sent based on the destination host, not the
+   page that initiated the request, so a host-only cookie on `api.talkwithlewis.com` is
+   already delivered by `fetch` calls originating from `talkwithlewis.com` (`SameSite=Lax`
+   permits it, because the two are same-site). Adding `Domain=.talkwithlewis.com` would
+   only *widen* the scope, attaching the session token to every static asset request to
+   the Vercel origin, which neither needs nor should see it. Narrower is strictly better,
+   and the unused knob is not worth adding.
 2. **Third-party auth rejected for now.** The existing ~70 lines (argon2 + httpOnly JWT
    cookie) are a correct implementation of the hard parts. A provider would add a network
    dependency to the auth path, make migration one-way (you stop holding password hashes),
@@ -306,10 +315,10 @@ dev loop.
 In order, after the first deploy:
 
 1. CI green on the PR.
-2. `curl https://api.lewis.app/api/health` returns `{"status": "ok"}`.
-3. Load `https://lewis.app`, sign up.
-4. `Set-Cookie` carries `Domain=.lewis.app; Secure; HttpOnly; SameSite=Lax`.
-5. The cookie rides a subsequent XHR to `api.lewis.app` (i.e. `/api/auth/me` succeeds).
+2. `curl https://api.talkwithlewis.com/api/health` returns `{"status": "ok"}`.
+3. Load `https://talkwithlewis.com`, sign up.
+4. `Set-Cookie` carries `Secure; HttpOnly; SameSite=Lax` and **no** `Domain` attribute.
+5. The cookie rides a subsequent XHR to `api.talkwithlewis.com` (i.e. `/api/auth/me` succeeds).
 6. `/api/chat` streams **incrementally**, not as one lump at the end.
 7. A disallowed origin fails CORS preflight.
 
