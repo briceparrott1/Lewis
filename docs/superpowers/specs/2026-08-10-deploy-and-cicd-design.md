@@ -188,7 +188,7 @@ No `cookie_domain` setting is added. The session cookie stays **host-only**, sco
 
 | Where | Variables |
 |---|---|
-| Railway (API) | `DATABASE_URL` (referenced from the Postgres service, internal), `JWT_SECRET` (freshly generated), `ANTHROPIC_API_KEY`, `COOKIE_SECURE=true`, `CORS_ORIGINS=https://talkwithlewis.com`, `MAX_RESULTS`, `AGENT_MODEL`, optional `LANGFUSE_*` |
+| Railway (API) | `DATABASE_URL` (referenced from the Postgres service, internal), `JWT_SECRET` (freshly generated), `ANTHROPIC_API_KEY`, `COOKIE_SECURE=true`, `CORS_ORIGINS=https://talkwithlewis.com`, `MAX_RESULTS`, `PORT=8000`, `AGENT_MODEL`, optional `LANGFUSE_*` |
 | Vercel (SPA) | `VITE_API_URL=https://api.talkwithlewis.com`, production scope only |
 | GitHub | none |
 
@@ -233,10 +233,18 @@ No `cookie_domain` setting is added. The session cookie stays **host-only**, sco
    - **Handle `$PORT`** (see below).
 
 **The `$PORT` change is required, not cosmetic.** The current `CMD` is exec-form with
-`--port 8000` hardcoded. Railway injects `$PORT` and routes to it, and exec form performs
-no shell expansion, so `${PORT}` would be passed as a literal string. Use
-`--port ${PORT:-8000}` under a shell or an entrypoint that reads the environment; the
-`:-8000` default keeps `docker compose` and local runs working unchanged.
+`--port 8000` hardcoded, and exec form performs no shell expansion, so `${PORT}` would be
+passed as a literal string. Use `--port ${PORT:-8000}` under a shell or an entrypoint that
+reads the environment; the `:-8000` default keeps `docker compose` and local runs working
+unchanged.
+
+**Pin the port on both sides: `PORT=8000` as a Railway variable, and target port `8000`
+on the custom domain.** Railway decides the routing target separately from whatever the
+container listens on, so leaving the port to auto-detection creates an invisible coupling
+between two independently-configured values. When they disagree the health check hits a
+dead port, which is indistinguishable in the logs from the application having crashed.
+Pinning both to 8000 also makes `docker run` locally and production listen on the same
+port via the `:-8000` fallback.
 
 **Frontend**
 
