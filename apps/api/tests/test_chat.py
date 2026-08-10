@@ -1,6 +1,10 @@
+from types import SimpleNamespace
+
 import pytest
+from langgraph.checkpoint.memory import MemorySaver
 from sqlalchemy import select
 
+import lewis_api.agent.graph as graph_module
 import lewis_api.chat.routes as chat_routes
 from lewis_api.db.models import ServedJob, UserProfile
 from lewis_api.main import app
@@ -349,22 +353,29 @@ async def test_a_node_raising_mid_turn_still_answers_and_still_saves_prefs(
     An exception from any graph node escaped the `async for`, so both
     write-backs were skipped and the client got no narrative, no clarify and
     no done frame — the user saw their own message and nothing else, with
-    their just-stated preferences silently dropped."""
+    their just-stated preferences silently dropped.
+
+    The fake raises BEFORE any `done` event, which is the only ordering
+    `run_agent` can actually produce: it yields `done` after `graph.astream`
+    completes, so a node exception always propagates first. The turn's prefs
+    are therefore never on the wire, and the route has to read them back out
+    of the checkpoint — which is what `aget_state` stands in for here.
+    """
     new_prefs = {"role_family": {"values": ["ml_engineering"], "strength": "hard"}}
 
     async def fake_run_agent(graph, **kwargs):
         yield {"type": "status", "text": "Searching your matches…"}
-        yield {
-            "type": "done",
-            "count": 0,
-            "served_keys": [],
-            "prefs": new_prefs,
-            "prefs_fingerprint": "fp-abc",
-        }
         raise RuntimeError("narration blew up")
 
+    class FakeGraph:
+        """Only the checkpoint read the failure path uses."""
+
+        async def aget_state(self, config):
+            assert config["configurable"]["thread_id"].endswith(":c1")
+            return SimpleNamespace(values={"prefs": new_prefs})
+
     monkeypatch.setattr(chat_routes, "run_agent", fake_run_agent)
-    app.state.agent_graph = object()
+    app.state.agent_graph = FakeGraph()
 
     await client.post(
         "/api/auth/signup", json={"email": "boom@e.com", "password": "hunter22"}
@@ -378,9 +389,73 @@ async def test_a_node_raising_mid_turn_still_answers_and_still_saves_prefs(
     assert "Something went wrong on my end" in resp.text
     assert "event: done" in resp.text
 
-    # ...and the turn's preferences were still written.
+    # ...and the turn's preferences were still written, recovered from the
+    # checkpoint rather than from a `done` event that never arrived.
     prof = await client.get("/api/profile")
     assert prof.json()["structured_prefs"] == new_prefs
+
+
+@pytest.mark.asyncio
+async def test_prefs_survive_a_real_node_failure_in_a_real_graph(client, monkeypatch):
+    """The same guarantee, with no fake in the agent at all.
+
+    `run_agent`, `build_graph` and the checkpointer are the real ones; only
+    the LLM and `fetch_candidates` are stubbed, and `fetch_candidates` is
+    sabotaged so `search_node` raises exactly the way a live failure would.
+    This is the test the fake above can't be: it pins the real event ordering
+    instead of asserting against a hand-written one.
+    """
+
+    class ScriptedLLM:
+        async def structured(self, system, user, tool_name, schema):
+            return {
+                "intent": "request_jobs",
+                "prefs_stated": {
+                    "role_family": {"values": ["ml_engineering"], "strength": "hard"},
+                    "locations": {"values": ["San Francisco"], "strength": "hard"},
+                    "work_mode": {"values": ["remote"], "strength": "soft"},
+                },
+            }
+
+        async def stream(self, system, user):
+            yield "…"
+
+    async def exploding_fetch_candidates(session, prefs, *, exclude_urls, limit=5000):
+        raise RuntimeError("the database went away mid-turn")
+
+    monkeypatch.setattr(graph_module, "fetch_candidates", exploding_fetch_candidates)
+
+    class _NullSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    def session_maker():
+        return _NullSession()
+
+    app.state.agent_graph = graph_module.build_graph(
+        ScriptedLLM(), session_maker, MemorySaver()
+    )
+
+    await client.post(
+        "/api/auth/signup", json={"email": "realboom@e.com", "password": "hunter22"}
+    )
+    resp = await client.post(
+        "/api/chat",
+        json={"message": "ml roles in SF, remote", "conversation_id": "c1"},
+    )
+    assert resp.status_code == 200
+    assert "Something went wrong on my end" in resp.text
+    assert "event: done" in resp.text
+
+    prof = await client.get("/api/profile")
+    assert prof.json()["structured_prefs"] == {
+        "role_family": {"values": ["ml_engineering"], "strength": "hard"},
+        "locations": {"values": ["San Francisco"], "strength": "hard"},
+        "work_mode": {"values": ["remote"], "strength": "soft"},
+    }
 
 
 @pytest.mark.asyncio

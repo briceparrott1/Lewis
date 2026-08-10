@@ -13,9 +13,15 @@ def select_results(
 ) -> list[RankedJob]:
     """Greedily build the final results, honoring the per-company cap, the
     per-industry cap, and the adjacent-seniority-tier cap. `ranked` must
-    already be sorted by score descending and hard-excluded via
-    seniority.filter_by_seniority. An "unknown" industry (unset in the seed
-    data) is unrestricted, mirroring how seniority.py treats "unknown".
+    already be sorted by score descending. An "unknown" industry (unset in the
+    seed data) is unrestricted, mirroring how seniority.py treats "unknown".
+
+    Exclusion has already happened upstream, in `score.passes_hard` — and only
+    there in practice: `passes_hard` compares seniority by case-folded
+    equality, which is strictly stricter than the ladder, so
+    `seniority.filter_by_seniority` removes nothing on either branch today
+    (measured: 0 removals across all 25 hard level-combinations on the real
+    corpus). This function only ever caps and orders; it never excludes.
 
     `user_seniority` is the user's stated level(s) — every one of them, so the
     adjacent-tier cap can't shift with the order they were listed in.

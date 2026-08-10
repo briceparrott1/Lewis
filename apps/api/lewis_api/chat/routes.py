@@ -37,6 +37,21 @@ def _frame(event: dict) -> str:
 # user's just-stated preference change with it.)
 
 
+async def _prefs_from_checkpoint(graph, thread_id: str, fallback: dict) -> dict:
+    """The turn's merged preferences, read back from the graph checkpoint.
+
+    Only used on the failure path: recovery must never be the reason a turn
+    fails, so anything unexpected here falls back to what was already stored.
+    """
+    try:
+        snapshot = await graph.aget_state({"configurable": {"thread_id": thread_id}})
+        prefs = snapshot.values.get("prefs")
+    except Exception:
+        logger.exception("Could not recover preferences for thread %s", thread_id)
+        return fallback
+    return prefs if isinstance(prefs, dict) else fallback
+
+
 async def _persist_prefs(user_id, prefs: dict) -> None:
     async with async_session_maker() as session:
         try:
@@ -161,6 +176,14 @@ async def chat(
                 yield _frame(event)
         except Exception:
             logger.exception("Chat turn failed for user %s", user_id)
+            # `run_agent` only emits `done` — the one event carrying the
+            # turn's prefs — after the graph has finished, so a node that
+            # raises means we never saw them. They are in the checkpoint
+            # regardless: `classify_node` merged and checkpointed them before
+            # the failing node ran. Read them back, or the user's just-stated
+            # preferences are lost and they have to restate them (this doesn't
+            # self-heal — the next turn on the thread starts from the profile).
+            final_prefs = await _prefs_from_checkpoint(graph, thread_id, prior_prefs)
             yield _frame({"type": "narrative", "text": _TURN_FAILED})
             yield _frame({"type": "done", "count": 0})
 
