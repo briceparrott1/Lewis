@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseSSEChunk } from "./sse";
 
 describe("parseSSEChunk", () => {
@@ -18,5 +18,24 @@ describe("parseSSEChunk", () => {
     const { events, rest } = parseSSEChunk("event: status\ndata: {");
     expect(events).toEqual([]);
     expect(rest).toContain("event: status");
+  });
+});
+
+describe("streamChat", () => {
+  it("posts to the configured API base", async () => {
+    vi.resetModules();
+    vi.stubEnv("VITE_API_URL", "https://api.example.com");
+    const fetchMock = vi.fn(async () => new Response(null, { status: 500 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { streamChat } = await import("./sse");
+    await expect(
+      streamChat({ message: "hi", conversation_id: "c1" }, () => {}),
+    ).rejects.toThrow("chat 500");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://api.example.com/api/chat",
+      expect.objectContaining({ credentials: "include" }),
+    );
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 });

@@ -1,4 +1,9 @@
-const BASE = "/api";
+// VITE_API_URL is the API *origin* — empty locally, where the Vite proxy makes
+// the dev loop same-origin. Every route lives under /api, so the prefix is
+// appended here rather than baked into the deployed variable. Trailing
+// slashes are stripped so a typo'd value (e.g. "https://api.example.com/")
+// can't double up into "//api" and 404 every route.
+export const BASE = (import.meta.env.VITE_API_URL ?? "").replace(/\/+$/, "") + "/api";
 
 async function handle(res: Response) {
   if (!res.ok) throw new Error(`${res.status}`);
