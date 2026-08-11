@@ -608,7 +608,10 @@ class _FakeBatches:
         status = "in_progress" if self.retrieve_calls == 1 else "ended"
         return SimpleNamespace(id=batch_id, processing_status=status)
 
-    def results(self, batch_id):
+    async def results(self, batch_id):
+        # Coroutine, matching the real AsyncBatches.results: callers await it
+        # to get the async iterator. A non-async fake here would let broken
+        # production code pass its tests.
         return _FakeResults(self._results)
 
 
@@ -800,7 +803,12 @@ Then add the method to `AnthropicLLM`, after `structured`:
 
         out: dict[str, dict] = {}
         input_tokens = output_tokens = 0
-        async for result in self._client.messages.batches.results(batch.id):
+        # `AsyncBatches.results` is itself a coroutine — it must be awaited to
+        # get the AsyncJSONLDecoder before iterating. Async-iterating the call
+        # directly type-checks against a naive fake and fails against the real
+        # client, so the test double below awaits too.
+        results = await self._client.messages.batches.results(batch.id)
+        async for result in results:
             if result.result.type != "succeeded":
                 logger.warning(
                     "batch request %s: %s", result.custom_id, result.result.type
