@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from lewis_api.agent.experience import extract_experience
 from lewis_api.agent.llm import AnthropicLLM
+from lewis_api.agent.tracing import observe_trace
 from lewis_api.auth.deps import get_current_user
 from lewis_api.db.base import get_session
 from lewis_api.db.models import User, UserProfile
@@ -48,7 +49,8 @@ async def upload_resume(
     profile = await _get_or_create(session, user.id)
     profile.resume_text = text
     try:
-        profile.experience = await extract_experience(text, AnthropicLLM())
+        with observe_trace("upload_resume", user_id=str(user.id)):
+            profile.experience = await extract_experience(text, AnthropicLLM())
         profile.experience_extracted_at = datetime.now(UTC)
     except Exception:
         # Non-fatal: the resume is stored either way, and matching still works
