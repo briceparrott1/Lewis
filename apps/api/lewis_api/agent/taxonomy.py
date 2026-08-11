@@ -208,5 +208,12 @@ def job_facet_schema() -> dict:
             "work_mode",
             "employment_type",
             "skill_tags",
+            # Required, but still nullable. Optional+nullable let the model
+            # drop the field silently, and 88.3% of real tagger output did
+            # exactly that. An explicit null still means "the posting didn't
+            # say"; it just has to be stated.
+            "location_city",
+            "location_region",
+            "location_country",
         ],
     }

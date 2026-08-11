@@ -57,6 +57,20 @@ def build_batch_prompt(jobs: list[Job]) -> tuple[str, str]:
     return _SYSTEM, "Jobs:\n" + json.dumps(compact)
 
 
+def _clean_location(value) -> str | None:
+    """Coerce one free-text location field to a trimmed string or None.
+
+    The enum fields are coerced to "unknown" and skill_tags is filtered against
+    the taxonomy; location had no equivalent, so a non-string survived `_clean`
+    and failed at commit() instead — taking the whole batch's tags with it.
+    Casing is left alone: both `matcher.score._verdict` and the SQL prefilter
+    case-fold, so it only affects display.
+    """
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
 def _clean(tag: dict) -> dict:
     """Coerce a raw LLM tag into in-vocabulary values."""
     out = {}
@@ -68,7 +82,7 @@ def _clean(tag: dict) -> dict:
         skill_tags = []
     out["skill_tags"] = [s for s in skill_tags if s in taxonomy.SKILLS]
     for field in ("location_city", "location_region", "location_country"):
-        out[field] = tag.get(field)
+        out[field] = _clean_location(tag.get(field))
     out["facets"] = {f: tag[f] for f in _SPARSE_FIELDS if tag.get(f) is not None}
     return out
 

@@ -388,3 +388,61 @@ async def test_db_error_in_one_batch_does_not_drop_or_poison_the_next(db_session
     assert len(jobs) == 4
     tagged_jobs = [j for j in jobs if j.taxonomy_version == TAXONOMY_VERSION]
     assert len(tagged_jobs) == 2
+
+
+def test_location_fields_are_required_by_the_schema():
+    """Optional + nullable let the model omit the field entirely, and the
+    system prompt's "never guess" pushes it to do exactly that. Required with
+    an explicit null keeps "the posting didn't say" expressible without
+    making omission the path of least resistance."""
+    from lewis_api.agent import taxonomy
+
+    schema = taxonomy.job_facet_schema()
+    for field in ("location_city", "location_region", "location_country"):
+        assert field in schema["required"], field
+        assert schema["properties"][field]["type"] == ["string", "null"]
+
+
+def test_clean_rejects_a_non_string_location_without_raising():
+    """A list here used to survive `_clean` and fail at commit() instead,
+    rolling back all 20 jobs in the batch. `_clean`'s docstring promises
+    cleaning happens before any job is mutated — this makes that true."""
+    cleaned = tagger._clean(
+        {
+            "external_id": "1",
+            "role_family": "backend_engineering",
+            "seniority": "senior",
+            "work_mode": "remote",
+            "employment_type": "full_time",
+            "skill_tags": [],
+            "location_city": ["San Francisco"],
+            "location_region": {"name": "CA"},
+            "location_country": 42,
+        }
+    )
+    assert cleaned["location_city"] is None
+    assert cleaned["location_region"] is None
+    assert cleaned["location_country"] is None
+
+
+def test_clean_strips_whitespace_and_preserves_casing():
+    """Casing is preserved deliberately: `_verdict` and the SQL prefilter both
+    case-fold, so stored case only affects what the SPA renders."""
+    cleaned = tagger._clean(
+        {
+            "external_id": "1",
+            "role_family": "backend_engineering",
+            "seniority": "senior",
+            "work_mode": "remote",
+            "employment_type": "full_time",
+            "skill_tags": [],
+            "location_city": "  San Francisco  ",
+            "location_region": "California\n",
+            "location_country": "   ",
+        }
+    )
+    assert cleaned["location_city"] == "San Francisco"
+    assert cleaned["location_region"] == "California"
+    # Whitespace-only collapses to None rather than "" — "" is already an
+    # UNKNOWN_SENTINEL, but None is the column's own absent value.
+    assert cleaned["location_country"] is None
