@@ -3,7 +3,6 @@ import re
 import httpx
 
 from lewis_api.agent.state import Job
-from lewis_api.jobs_db.normalize import DESCRIPTION_CAP
 
 _TAG = re.compile(r"<[^>]+>")
 _URL = "https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true"
@@ -34,7 +33,7 @@ async def fetch_greenhouse(token: str, client: httpx.AsyncClient) -> list[Job]:
                 url=item["absolute_url"],
                 posted_at=item.get("updated_at"),
                 compensation=None,
-                description=_strip_html(item.get("content"))[:DESCRIPTION_CAP],
+                description=_strip_html(item.get("content")),
             )
         )
     return jobs
