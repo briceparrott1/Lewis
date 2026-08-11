@@ -36,4 +36,20 @@ describe("BASE", () => {
     expect(BASE).toBe("https://api.example.com/api");
     vi.unstubAllEnvs();
   });
+
+  it("strips a trailing slash so the path doesn't double up", async () => {
+    vi.resetModules();
+    vi.stubEnv("VITE_API_URL", "https://api.example.com/");
+    const { BASE } = await import("./api");
+    expect(BASE).toBe("https://api.example.com/api");
+    vi.unstubAllEnvs();
+  });
+
+  it("strips multiple trailing slashes", async () => {
+    vi.resetModules();
+    vi.stubEnv("VITE_API_URL", "https://api.example.com//");
+    const { BASE } = await import("./api");
+    expect(BASE).toBe("https://api.example.com/api");
+    vi.unstubAllEnvs();
+  });
 });
