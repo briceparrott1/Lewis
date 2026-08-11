@@ -24,6 +24,9 @@ class _NoopLLM:
     async def structured(self, system, user, tool_name, schema):
         return {"tags": []}
 
+    async def structured_batch(self, requests, tool_name, schema, **kw):
+        return {}
+
 
 async def main(boards: int, dry_run: bool) -> None:
     entries = load_seed()[:boards]

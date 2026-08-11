@@ -13,26 +13,6 @@ class FakeLLM:
     def __init__(self):
         self.calls = 0
 
-    async def structured(self, system, user, tool_name, schema):
-        self.calls += 1
-        import json
-
-        ids = [j["external_id"] for j in json.loads(user.split("Jobs:\n", 1)[1])]
-        return {
-            "tags": [
-                {
-                    "external_id": i,
-                    "role_family": "backend_engineering",
-                    "seniority": "senior",
-                    "work_mode": "remote",
-                    "employment_type": "full_time",
-                    "skill_tags": ["go", "postgres"],
-                    "comp_min": 180000,
-                }
-                for i in ids
-            ]
-        }
-
     async def structured_batch(
         self, requests, tool_name, schema, *, poll_seconds=30, timeout_seconds=86_400
     ):
@@ -118,7 +98,7 @@ async def test_already_tagged_jobs_are_skipped(db_session):
     await tagger.tag_untagged(db_session, FakeLLM(), batch_size=20)
     llm = FakeLLM()
     assert await tagger.tag_untagged(db_session, llm, batch_size=20) == (0, 0)
-    assert llm.last_requests == []  # nothing pending, nothing submitted
+    assert llm.calls == 0  # nothing pending, zero LLM interaction
 
 
 async def test_out_of_vocabulary_values_are_rejected_not_written(db_session):
@@ -371,14 +351,15 @@ async def test_db_error_in_one_batch_does_not_drop_or_poison_the_next(db_session
     must not leave the session unusable afterwards — Task 5's pipeline keeps
     querying this same session once tag_untagged returns.
 
-    Forces a real DB error inside the first batch's `apply_tags` commit by
-    having the LLM's first response also stage a `Job` insert that violates
-    the `url` UNIQUE constraint. (Staging it before `tag_untagged` starts
-    doesn't work: SQLAlchemy's autoflush would trigger the same error on
+    Forces a real DB error inside the first batch's own `try` by having the
+    LLM's first response also stage a `Job` insert that violates the `url`
+    UNIQUE constraint. (Staging it before `tag_untagged` starts doesn't
+    work: SQLAlchemy's autoflush would trigger the same error on
     `tag_untagged`'s very first, unrelated query, before any batch — and
     any try/except — is even reached. Injecting it via the first LLM call
-    lands it exactly where a real mid-run DB failure would: inside the
-    first batch's own commit.)
+    instead lands it where a real mid-run DB failure would: the reload of
+    that batch's `Job` rows autoflushes the staged insert, and the
+    violation surfaces there, still inside the same `try` as `apply_tags`.)
     """
     seeded = await _seed_jobs(db_session, 4)  # batch_size=2 below -> 2 batches
 
@@ -395,8 +376,9 @@ async def test_db_error_in_one_batch_does_not_drop_or_poison_the_next(db_session
     class ConflictInjectingLLM:
         """Behaves like FakeLLM, but its first response also sneaks a
         UNIQUE-violating insert into the session — simulating some
-        unrelated write landing in the same session right as the first
-        batch's commit happens."""
+        unrelated write landing in the same session right before the first
+        batch's own `Job` reload, whose autoflush is where it actually
+        surfaces."""
 
         def __init__(self):
             self.calls = 0
@@ -555,6 +537,40 @@ async def test_tag_untagged_leaves_a_failed_batch_stale(db_session):
     jobs = list(await db_session.scalars(select(Job).order_by(Job.external_id)))
     versions = [j.taxonomy_version for j in jobs]
     assert versions.count(None) == 2
+    assert versions.count(TAXONOMY_VERSION) == 2
+
+
+async def test_tag_untagged_counts_partial_batch_jobs_as_failed(db_session):
+    """A request can come back SUCCEEDED but with tags for only some of its
+    jobs — realistic with `max_tokens=8192` and full descriptions truncating
+    the tool call's output. Those jobs must still be counted as failed and
+    left stale, or `tagged + failed` silently undercounts `pending` — the
+    exact "46.6% and no way to know which" problem this task exists to fix."""
+
+    class _PartialTags(FakeLLM):
+        async def structured_batch(self, requests, tool_name, schema, **kw):
+            full = await FakeLLM.structured_batch(
+                self, requests, tool_name, schema, **kw
+            )
+            # Drop the last job's tag from every request's response, as if
+            # the model's output got cut off mid-list.
+            return {
+                custom_id: {"tags": result["tags"][:-1]}
+                for custom_id, result in full.items()
+            }
+
+    await _seed_jobs(db_session, 3)
+    tagged, failed = await tagger.tag_untagged(
+        db_session, _PartialTags(), batch_size=20
+    )
+
+    assert tagged == 2
+    assert failed == 1
+    assert tagged + failed == 3  # every pending job accounted for
+
+    jobs = list(await db_session.scalars(select(Job).order_by(Job.external_id)))
+    versions = [j.taxonomy_version for j in jobs]
+    assert versions.count(None) == 1  # the dropped job stays stale to retry
     assert versions.count(TAXONOMY_VERSION) == 2
 
 

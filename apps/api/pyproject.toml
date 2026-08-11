@@ -50,6 +50,9 @@ ignore = ["B008"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# `scripts/` isn't a packaged module (only `lewis_api*` is installed); this
+# lets tests import it as `scripts.<name>` without adding it to the package.
+pythonpath = ["."]
 
 [tool.setuptools.packages.find]
 include = ["lewis_api*"]

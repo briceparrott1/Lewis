@@ -16,26 +16,6 @@ class FakeLLM:
     def __init__(self):
         self.calls = 0
 
-    async def structured(self, system, user, tool_name, schema):
-        self.calls += 1
-        import json
-
-        ids = [j["external_id"] for j in json.loads(user.split("Jobs:\n", 1)[1])]
-        return {
-            "tags": [
-                {
-                    "external_id": i,
-                    "role_family": "backend_engineering",
-                    "seniority": "senior",
-                    "work_mode": "remote",
-                    "employment_type": "full_time",
-                    "skill_tags": ["go", "postgres"],
-                    "comp_min": 180000,
-                }
-                for i in ids
-            ]
-        }
-
     async def structured_batch(
         self, requests, tool_name, schema, *, poll_seconds=30, timeout_seconds=86_400
     ):

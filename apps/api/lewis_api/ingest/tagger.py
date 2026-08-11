@@ -220,6 +220,12 @@ async def tag_untagged(
         system, user = build_batch_prompt(jobs)
         requests.append((custom_id, system, user))
 
+    if not requests:
+        # Nothing pending. Guarantees zero LLM interaction rather than
+        # relying on `llm.structured_batch` to short-circuit an empty list
+        # itself.
+        return 0, 0
+
     try:
         results = await llm.structured_batch(
             requests, tool_name="tag_jobs", schema=schema
@@ -247,7 +253,13 @@ async def tag_untagged(
             # where a prior batch's staged write actually fails. Loading
             # here — not before the try — keeps both inside the catch.
             jobs = list(await session.scalars(select(Job).where(Job.id.in_(id_batch))))
-            tagged += await apply_tags(session, jobs, result.get("tags", []))
+            applied = await apply_tags(session, jobs, result.get("tags", []))
+            tagged += applied
+            # `apply_tags` returns fewer than `len(id_batch)` when the model
+            # omits or mismatches some jobs in the request (e.g. output
+            # truncation) — those rows stay stale and must still be counted,
+            # or `tagged + failed` silently undercounts `pending`.
+            failed += len(id_batch) - applied
         except Exception:
             # The commit itself can fail and poison the transaction for every
             # batch that follows. Roll back so the session comes out usable.
