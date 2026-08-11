@@ -45,12 +45,25 @@ _SPARSE_FIELDS = (
 
 
 def build_batch_prompt(jobs: list[Job]) -> tuple[str, str]:
+    """Project a batch of jobs into the tagger's input payload.
+
+    `compensation` is here because the schema asks for comp_min/comp_max and
+    the Ashby fetcher pays to request it (`?includeCompensation=true`) — it was
+    fetched, stored, and then never shown to the model, which is why `facets`
+    came back empty on every job.
+
+    `description` is not truncated here. The fetchers already cap it at 8,000
+    characters on the way in, and comp, visa, and years-of-experience language
+    usually appears late in a posting, so a second slice here just hides the
+    fields the schema is asking for.
+    """
     compact = [
         {
             "external_id": j.external_id,
             "title": j.title,
             "location": j.location_raw,
-            "description": (j.description or "")[:600],
+            "compensation": j.compensation_raw,
+            "description": j.description or "",
         }
         for j in jobs
     ]

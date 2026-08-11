@@ -446,3 +446,28 @@ def test_clean_strips_whitespace_and_preserves_casing():
     # Whitespace-only collapses to None rather than "" — "" is already an
     # UNKNOWN_SENTINEL, but None is the column's own absent value.
     assert cleaned["location_country"] is None
+
+
+def test_prompt_carries_compensation_and_the_full_description():
+    """The schema asks for comp_min/comp_max/years/visa, but the prompt never
+    included compensation_raw — so facets came back {} on 60/60 real jobs.
+    The 600-char slice compounded it: comp and visa language sits late in a
+    posting."""
+    import json
+
+    from lewis_api.db.models import Job
+
+    job = Job(
+        external_id="1",
+        url="https://x.com/a/1",
+        title="Staff Engineer",
+        location_raw="San Francisco, CA",
+        compensation_raw="$180,000 - $240,000 USD",
+        description="A" * 700 + "VISA SPONSORSHIP AVAILABLE",
+    )
+    _system, user = tagger.build_batch_prompt([job])
+    payload = json.loads(user.split("Jobs:\n", 1)[1])
+
+    assert payload[0]["compensation"] == "$180,000 - $240,000 USD"
+    assert payload[0]["description"].endswith("VISA SPONSORSHIP AVAILABLE")
+    assert len(payload[0]["description"]) == 726
