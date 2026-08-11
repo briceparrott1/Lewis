@@ -1,8 +1,73 @@
 # Lewis — Project Status
 
-**As of 2026-08-09** | Repo: https://github.com/briceparrott1/Lewis | Branch: `worktree-job-matching-redesign`
+**As of 2026-08-11** | Repo: https://github.com/briceparrott1/Lewis | Branch: `main`
 
-## 🟢 Job Matching Redesign — COMPLETE, PR open, awaiting merge
+## 🚀 Lewis is DEPLOYED — https://talkwithlewis.com
+
+SPA on Vercel at the apex (`www` 307s to it); API on Railway at
+`api.talkwithlewis.com`; managed Postgres on Railway's private network. Two origins,
+one registrable domain, so they are cross-origin but **same-site** and the existing
+`SameSite=Lax` cookie auth survives untouched.
+
+- **Spec:** `docs/superpowers/specs/2026-08-10-deploy-and-cicd-design.md`
+- **Plan:** `docs/superpowers/plans/2026-08-10-deploy-and-cicd.md` (14 tasks, 4 phases)
+- **Merged:** PR #5 (CI), PR #6 (backend), PR #7 (frontend). Code phases 1–3 complete.
+
+Verified from outside: `/api/health` 200; SPA 200; CORS preflight from
+`https://talkwithlewis.com` returns `allow-origin` + `allow-credentials`, and a
+disallowed origin gets 400 with **no** `allow-origin`; the built SPA bundle targets
+`https://api.talkwithlewis.com`.
+
+**Not yet verified (needs a browser):** signup/login cookie round-trip, and that
+`/api/chat` streams incrementally rather than arriving in one lump. The SSE check is the
+one not to skip — buffered streaming passes every test and only manifests in a browser.
+
+### CI now gates `main`
+
+`.github/workflows/ci.yml` — three parallel jobs (`api`, `web`, `docker`) on every PR.
+The `api` job runs pytest against a `postgres:16` service container, then
+`alembic upgrade head` + `alembic check`, which is what stops model/migration drift from
+shipping green. The `docker` job builds **and boots** the image; build alone could not
+catch the `IndexError` that crash-looped the first real deploy.
+
+### Deploy gotchas worth not rediscovering
+
+1. **`.env.example` is not a deployment checklist.** Railway prefills its variable editor
+   from it, and its `DATABASE_URL` points at `db:5432` — the docker-compose service name.
+   Pasted as-is it produces `socket.gaierror: Name or service not known` from the
+   container. Reference `${{Postgres.DATABASE_URL}}` instead; a pasted literal also goes
+   stale when Railway rotates credentials.
+2. **Railway's pre-deploy command must be `/app/.venv/bin/alembic upgrade head`**, not
+   `uv run alembic …`. `uv run` re-syncs with default groups on every invocation, undoing
+   the image's `--no-dev`, reinstalling ruff/black at container start, and making boot
+   depend on PyPI.
+3. **`PORT=8000` is pinned on both sides** — the variable and the domain's target port —
+   because Railway routes to a target configured separately from what the container
+   listens on, and a mismatch looks exactly like a crash.
+4. **Cloudflare records must be DNS-only (grey cloud).** Proxying blocks Railway's domain
+   verification, and it would buffer the SSE stream.
+5. **Apex is primary; `www` redirects to it.** Reversed, the browser sits on `www`, sends
+   that as its `Origin`, and `CORS_ORIGINS` rejects every request.
+6. **The API must run exactly one replica** — the LangGraph agent uses in-process
+   `MemorySaver`, so a second replica silently loses clarify state and every deploy drops
+   in-flight conversations.
+
+### Follow-ons, in rough priority order
+
+- **`MemorySaver` → `AsyncPostgresSaver`.** The real prerequisite for scaling out;
+  `langgraph-checkpoint-postgres` is already a dependency.
+- **Rotate the Postgres password** (it was disclosed in a chat transcript) and switch the
+  API's `DATABASE_URL` to the `${{Postgres.DATABASE_URL}}` reference so rotation stops
+  breaking deploys.
+- **Guard against an unset `VITE_API_URL` at build time.** If it were ever missing,
+  `/api/*` would fall through the SPA rewrite and return `index.html` with a 200.
+- Corpus maintenance worker (Railway Cron, not a queue — the work is clock-triggered).
+- Split `identity` / `corpus` Postgres schemas; HS256 → RS256/EdDSA.
+- `.env.example` should mark `DATABASE_URL` local-only.
+
+---
+
+## 🟢 Job Matching Redesign — COMPLETE, merged
 
 All 18 tasks implemented, reviewed, and verified. **The only remaining step is
 merging the PR into `main`.**
