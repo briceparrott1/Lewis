@@ -68,7 +68,9 @@ def test_filter_by_seniority_keeps_a_job_matching_any_stated_level():
 
 
 def test_filter_by_seniority_survives_a_null_job_seniority():
-    """`fetch_candidates` returns nullable facet columns; the matcher's
-    unknown-never-excludes rule must hold here too, not just in score.py."""
+    """`fetch_candidates` returns nullable facet columns, so this ladder filter
+    must treat an unlabeled job as unrestricted rather than raising on it.
+    (Exclusion for a hard seniority preference is `passes_hard`'s job, and it
+    has already dropped unlabeled jobs by the time this runs.)"""
     ranked = [{"external_id": "1", "seniority": None}, {"external_id": "2"}]
     assert filter_by_seniority(ranked, ["senior"]) == ranked

@@ -38,12 +38,27 @@ def test_soft_mismatch_does_not_exclude_but_scores_down():
     assert record["role_family"]["contribution"] == -2.5  # -weight / 2
 
 
-def test_unknown_job_facet_never_excludes_even_for_a_hard_pref():
+def test_unknown_job_facet_excludes_under_a_hard_pref():
+    # A hard preference is an absolute requirement, so an unproven facet isn't
+    # good enough: unknown excludes exactly as a mismatch does. The verdict
+    # stays "unknown" — only the exclusion consequence is shared.
     job = {**JOB, "work_mode": "unknown"}
     prefs = _pref("work_mode", ["remote"], "hard")
+    assert passes_hard(job, prefs) is False
+    _, record = score_job(job, prefs, {})
+    assert record["work_mode"]["verdict"] == "unknown"
+
+
+def test_unknown_job_facet_does_not_exclude_under_a_soft_pref():
+    # The unchanged half of the rule: soft preferences never exclude, and an
+    # unknown facet still demotes by exactly UNKNOWN_PENALTY rather than by
+    # the larger mismatch penalty.
+    job = {**JOB, "work_mode": "unknown"}
+    prefs = _pref("work_mode", ["remote"], "soft")
     assert passes_hard(job, prefs) is True
     _, record = score_job(job, prefs, {})
     assert record["work_mode"]["verdict"] == "unknown"
+    assert record["work_mode"]["contribution"] == -0.5  # -UNKNOWN_PENALTY
 
 
 def test_unknown_demotes_below_a_known_match():
