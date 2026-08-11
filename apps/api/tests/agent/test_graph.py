@@ -467,9 +467,10 @@ async def test_resume_derived_proposals_never_merge_into_prefs(graph):
 #
 # `_proposals()` is non-empty for as long as the resume suggests a role family
 # the user hasn't stated, and nothing cleared it. `search_node` resets
-# `clarify_count`, so routing went clarify / clarify / search / clarify /
-# clarify / search... — the identical question on 2 of every 3 turns, with no
-# escape but stating a role_family. Declining didn't help.
+# `clarify_count`, so routing cycled clarify... up to the cap, one search, reset,
+# and the identical question again — with no escape but stating a role_family.
+# Declining didn't help. Raising MAX_CONSECUTIVE_CLARIFIES only lengthens that
+# cycle, which is why the fix is the content-keyed latch, not the cap.
 
 CAREER_CHANGER = {
     "role_families": ["design"],
@@ -520,8 +521,10 @@ async def test_a_new_resume_with_a_different_proposal_asks_again(graph):
     g = graph_module.build_graph(llm, maker, MemorySaver())
 
     asked = 0
-    # Turns 2 and 3 exhaust the clarify cap and search, which is what resets
-    # `clarify_count` — turn 4 is a fresh turn with a genuinely new proposal.
+    # Turns 2 and 3 still clarify, but for some other reason: the proposal is
+    # latched, so `_proposals()` is empty and `has_proposals` is False. Turn 4
+    # asks again purely because the new resume produces a different proposal
+    # key — the latch is keyed on content, not on a boolean.
     experiences = [
         CAREER_CHANGER,
         CAREER_CHANGER,

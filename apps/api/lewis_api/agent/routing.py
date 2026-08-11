@@ -7,7 +7,12 @@ COMPLETENESS_THRESHOLD = 0.55
 
 # Ask at most this many times in a row before searching with what we have.
 # Multi-fire clarify is the point; interrogation is not.
-MAX_CONSECUTIVE_CLARIFIES = 2
+#
+# This is also the backstop for every ask-once latch in the graph
+# (`proposals_offered`, `offered_relaxations`): if one of them ever fails to
+# latch, this cap is the only thing that lets a search through, so raising it
+# lengthens that failure mode as well as the intended conversation.
+MAX_CONSECUTIVE_CLARIFIES = 5
 
 
 def route(
