@@ -1,3 +1,4 @@
+import { BASE } from "../api";
 import type { ChatEvent } from "../types";
 
 export function parseSSEChunk(buffer: string): { events: ChatEvent[]; rest: string } {
@@ -23,7 +24,7 @@ export async function streamChat(
   onEvent: (e: ChatEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch("/api/chat", {
+  const res = await fetch(`${BASE}/chat`, {
     method: "POST",
     credentials: "include",
     headers: { "content-type": "application/json" },
