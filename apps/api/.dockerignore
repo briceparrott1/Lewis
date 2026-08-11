@@ -1,0 +1,21 @@
+# apps/api/.dockerignore
+# The host virtualenv is macOS-native and would clobber the Linux one built in
+# the dependency layer. Everything here is a local build artifact.
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# A developer's local .env (and any .env.* variant) must never be baked into
+# the image via `COPY . .` — Railway builds from git, but a stray local .env
+# would silently ship secrets. Same for .git and dev-only directories that
+# have no runtime purpose in the container. NOTE: alembic/ and alembic.ini
+# are NOT ignored — Railway's pre-deploy command runs migrations from inside
+# the built image and needs them present.
+.env
+.env.*
+.git
+tests/
+scripts/

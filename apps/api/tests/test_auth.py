@@ -55,3 +55,16 @@ async def test_me_rejects_tampered_cookie(client):
     client.cookies.set("access_token", "tampered.token.value")
     resp = await client.get("/api/auth/me")
     assert resp.status_code == 401
+
+
+async def test_session_cookie_is_host_only(client):
+    resp = await client.post(
+        "/api/auth/signup", json={"email": "host@only.com", "password": "hunter2"}
+    )
+    assert resp.status_code == 201
+    set_cookie = resp.headers["set-cookie"].lower()
+    # No Domain attribute, deliberately. The cookie stays scoped to the API
+    # host, so the session token never rides along to the SPA origin.
+    assert "domain=" not in set_cookie
+    assert "httponly" in set_cookie
+    assert "samesite=lax" in set_cookie
