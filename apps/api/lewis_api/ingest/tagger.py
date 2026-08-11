@@ -181,8 +181,12 @@ async def tag_untagged(
     *,
     batch_size: int = 20,
     limit: int | None = None,
-) -> int:
-    """Tag every job whose taxonomy_version is stale. Fail-open per batch.
+) -> tuple[int, int]:
+    """Tag every job whose taxonomy_version is stale. Returns (tagged, failed).
+
+    Submitted as one Message Batch — half price, and tagging has no latency
+    requirement. Fail-open is unchanged: a request that doesn't come back
+    leaves its rows at their stale version to retry on the next run.
 
     Only (id, external_id) pairs are loaded up front — enough to batch
     without collisions — and each batch's `Job` rows are loaded fresh right
@@ -204,40 +208,54 @@ async def tag_untagged(
         "required": ["tags"],
     }
 
-    tagged = 0
-    for id_batch in _batch_pending_ids(pending, batch_size):
+    id_batches = _batch_pending_ids(pending, batch_size)
+    ids_by_batch: dict[str, list[uuid.UUID]] = {}
+    requests: list[tuple[str, str, str]] = []
+    for index, id_batch in enumerate(id_batches):
         jobs = list(await session.scalars(select(Job).where(Job.id.in_(id_batch))))
-        system, user = build_batch_prompt(jobs)
-        try:
-            result = await llm.structured(
-                system=system, user=user, tool_name="tag_jobs", schema=schema
-            )
-        except Exception:
-            # Fail open: these rows keep a stale version and retry next run.
-            # The LLM call never touches the DB, so there's nothing to roll
-            # back.
-            logger.warning(
-                "tagging batch failed: LLM request error (%d jobs)",
-                len(jobs),
-                exc_info=True,
-            )
+        if not jobs:
             continue
+        custom_id = f"batch-{index}"
+        ids_by_batch[custom_id] = id_batch
+        system, user = build_batch_prompt(jobs)
+        requests.append((custom_id, system, user))
 
+    try:
+        results = await llm.structured_batch(
+            requests, tool_name="tag_jobs", schema=schema
+        )
+    except Exception:
+        # Fail open for the whole submission: nothing was written, so every
+        # row keeps its stale version and retries on the next run.
+        logger.warning(
+            "batch submission failed (%d requests)", len(requests), exc_info=True
+        )
+        return 0, sum(len(ids) for ids in ids_by_batch.values())
+
+    tagged = failed = 0
+    for custom_id, id_batch in ids_by_batch.items():
+        result = results.get(custom_id)
+        if result is None:
+            # Errored, expired, or canceled. Leave the rows stale.
+            failed += len(id_batch)
+            continue
         try:
+            # Reloaded fresh here, inside this try, rather than reused from
+            # the prompt-building loop above: a rollback below expires every
+            # ORM object already loaded into the session, including rows for
+            # batches still to come, and this reload's own autoflush can be
+            # where a prior batch's staged write actually fails. Loading
+            # here — not before the try — keeps both inside the catch.
+            jobs = list(await session.scalars(select(Job).where(Job.id.in_(id_batch))))
             tagged += await apply_tags(session, jobs, result.get("tags", []))
         except Exception:
-            # This stage does touch the DB — the commit itself can fail
-            # (e.g. a real Postgres error), which poisons the transaction
-            # for anything else run on this session. Roll back so the
-            # session comes out usable. Safe to do here: `jobs` was loaded
-            # fresh for this batch alone and is discarded on `continue`, so
-            # expiring it costs nothing, and the next batch loads its own
-            # rows against a clean transaction.
+            # The commit itself can fail and poison the transaction for every
+            # batch that follows. Roll back so the session comes out usable.
             await session.rollback()
+            failed += len(id_batch)
             logger.warning(
                 "tagging batch failed: could not apply tags (%d jobs)",
-                len(jobs),
+                len(id_batch),
                 exc_info=True,
             )
-            continue
-    return tagged
+    return tagged, failed

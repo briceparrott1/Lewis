@@ -24,6 +24,9 @@ class IngestReport:
     jobs_upserted: int = 0
     jobs_closed: int = 0
     jobs_tagged: int = 0
+    # Without this, `jobs_tagged` alone reads the same whether the run tagged
+    # everything or only what didn't fail.
+    jobs_tag_failed: int = 0
 
 
 async def ingest_boards(
@@ -58,5 +61,7 @@ async def ingest_boards(
     report.jobs_closed = await repository.close_missing(
         session, swept_company_ids, seen_urls
     )
-    report.jobs_tagged = await tag_untagged(session, llm, batch_size=batch_size)
+    report.jobs_tagged, report.jobs_tag_failed = await tag_untagged(
+        session, llm, batch_size=batch_size
+    )
     return report

@@ -36,6 +36,31 @@ class FakeLLM:
             ]
         }
 
+    async def structured_batch(
+        self, requests, tool_name, schema, *, poll_seconds=30, timeout_seconds=86_400
+    ):
+        self.calls += 1
+        import json
+
+        out = {}
+        for custom_id, _system, user in requests:
+            ids = [j["external_id"] for j in json.loads(user.split("Jobs:\n", 1)[1])]
+            out[custom_id] = {
+                "tags": [
+                    {
+                        "external_id": i,
+                        "role_family": "backend_engineering",
+                        "seniority": "senior",
+                        "work_mode": "remote",
+                        "employment_type": "full_time",
+                        "skill_tags": ["go", "postgres"],
+                        "comp_min": 180000,
+                    }
+                    for i in ids
+                ]
+            }
+        return out
+
 
 A = SeedEntry(company="A", source="greenhouse", board_token="a", industry="devtools")
 B = SeedEntry(company="B", source="ashby", board_token="b", industry="fintech")

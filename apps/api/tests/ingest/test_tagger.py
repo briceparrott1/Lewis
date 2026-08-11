@@ -33,6 +33,35 @@ class FakeLLM:
             ]
         }
 
+    async def structured_batch(
+        self, requests, tool_name, schema, *, poll_seconds=30, timeout_seconds=86_400
+    ):
+        self.calls += 1
+        self.last_requests = requests  # for asserting how many requests were sent
+        import json
+
+        out = {}
+        for custom_id, _system, user in requests:
+            ids = [j["external_id"] for j in json.loads(user.split("Jobs:\n", 1)[1])]
+            out[custom_id] = {
+                "tags": [
+                    {
+                        "external_id": i,
+                        "role_family": "backend_engineering",
+                        "seniority": "senior",
+                        "work_mode": "remote",
+                        "employment_type": "full_time",
+                        "skill_tags": ["go", "postgres"],
+                        "location_city": "San Francisco",
+                        "location_region": "California",
+                        "location_country": "United States",
+                        "comp_min": 180000,
+                    }
+                    for i in ids
+                ]
+            }
+        return out
+
 
 async def _seed_jobs(db_session, n: int, *, company_name: str = "Acme"):
     company = Company(
@@ -64,7 +93,7 @@ async def _seed_jobs(db_session, n: int, *, company_name: str = "Acme"):
 
 async def test_tag_untagged_writes_facets_and_version(db_session):
     await _seed_jobs(db_session, 3)
-    tagged = await tagger.tag_untagged(db_session, FakeLLM(), batch_size=20)
+    tagged, _failed = await tagger.tag_untagged(db_session, FakeLLM(), batch_size=20)
     assert tagged == 3
 
     jobs = (await db_session.scalars(select(Job))).all()
@@ -80,15 +109,16 @@ async def test_tag_untagged_batches_by_batch_size(db_session):
     await _seed_jobs(db_session, 5)
     llm = FakeLLM()
     await tagger.tag_untagged(db_session, llm, batch_size=2)
-    assert llm.calls == 3  # 2 + 2 + 1
+    assert llm.calls == 1  # one Message Batch submission
+    assert len(llm.last_requests) == 3  # 2 + 2 + 1 jobs per request
 
 
 async def test_already_tagged_jobs_are_skipped(db_session):
     await _seed_jobs(db_session, 2)
     await tagger.tag_untagged(db_session, FakeLLM(), batch_size=20)
     llm = FakeLLM()
-    assert await tagger.tag_untagged(db_session, llm, batch_size=20) == 0
-    assert llm.calls == 0
+    assert await tagger.tag_untagged(db_session, llm, batch_size=20) == (0, 0)
+    assert llm.last_requests == []  # nothing pending, nothing submitted
 
 
 async def test_out_of_vocabulary_values_are_rejected_not_written(db_session):
@@ -107,6 +137,12 @@ async def test_out_of_vocabulary_values_are_rejected_not_written(db_session):
                         "skill_tags": ["go", "telepathy"],
                     }
                 ]
+            }
+
+        async def structured_batch(self, requests, tool_name, schema, **kw):
+            return {
+                custom_id: await self.structured(system, user, tool_name, schema)
+                for custom_id, system, user in requests
             }
 
     await tagger.tag_untagged(db_session, BadLLM(), batch_size=20)
@@ -203,8 +239,14 @@ async def test_malformed_skill_tags_shape_does_not_abort_later_batches(db_sessio
                 ]
             }
 
+        async def structured_batch(self, requests, tool_name, schema, **kw):
+            return {
+                custom_id: await self.structured(system, user, tool_name, schema)
+                for custom_id, system, user in requests
+            }
+
     llm = PartiallyMalformedLLM()
-    tagged = await tagger.tag_untagged(db_session, llm, batch_size=2)
+    tagged, _failed = await tagger.tag_untagged(db_session, llm, batch_size=2)
 
     assert llm.calls == 2
     assert tagged == 4
@@ -253,8 +295,14 @@ async def test_apply_tags_exception_does_not_abort_later_batches(db_session):
                 ]
             }
 
+        async def structured_batch(self, requests, tool_name, schema, **kw):
+            return {
+                custom_id: await self.structured(system, user, tool_name, schema)
+                for custom_id, system, user in requests
+            }
+
     llm = FirstBatchRaisesLLM()
-    tagged = await tagger.tag_untagged(db_session, llm, batch_size=2)
+    tagged, _failed = await tagger.tag_untagged(db_session, llm, batch_size=2)
 
     assert llm.calls == 2
     assert tagged == 2  # only the second batch's 2 jobs
@@ -304,9 +352,9 @@ async def test_same_external_id_across_companies_is_split_across_batches(db_sess
     await db_session.commit()
 
     llm = FakeLLM()
-    tagged = await tagger.tag_untagged(db_session, llm, batch_size=20)
+    tagged, _failed = await tagger.tag_untagged(db_session, llm, batch_size=20)
 
-    assert llm.calls == 2  # partitioned, not sent together
+    assert len(llm.last_requests) == 2  # partitioned, not sent together
     assert tagged == 2
 
     await db_session.refresh(job_a)
@@ -374,8 +422,14 @@ async def test_db_error_in_one_batch_does_not_drop_or_poison_the_next(db_session
                 ]
             }
 
+        async def structured_batch(self, requests, tool_name, schema, **kw):
+            return {
+                custom_id: await self.structured(system, user, tool_name, schema)
+                for custom_id, system, user in requests
+            }
+
     llm = ConflictInjectingLLM()
-    tagged = await tagger.tag_untagged(db_session, llm, batch_size=2)
+    tagged, _failed = await tagger.tag_untagged(db_session, llm, batch_size=2)
 
     assert llm.calls == 2  # both batches were sent to the LLM regardless
     assert tagged == 2  # only the batch whose commit didn't collide
@@ -471,3 +525,44 @@ def test_prompt_carries_compensation_and_the_full_description():
     assert payload[0]["compensation"] == "$180,000 - $240,000 USD"
     assert payload[0]["description"].endswith("VISA SPONSORSHIP AVAILABLE")
     assert len(payload[0]["description"]) == 726
+
+
+async def test_tag_untagged_returns_tagged_and_failed_counts(db_session):
+    """The report couldn't tell "tagged everything" from "tagged what didn't
+    fail" — the corpus sat at 46.6% with no way to know which."""
+    await _seed_jobs(db_session, 3)
+    tagged, failed = await tagger.tag_untagged(db_session, FakeLLM(), batch_size=20)
+    assert (tagged, failed) == (3, 0)
+
+
+async def test_tag_untagged_leaves_a_failed_batch_stale(db_session):
+    """Fail-open, unchanged from the synchronous loop: a request that doesn't
+    come back leaves its rows at their old version to retry next run."""
+
+    class _HalfFails(FakeLLM):
+        async def structured_batch(self, requests, tool_name, schema, **kw):
+            full = await FakeLLM.structured_batch(
+                self, requests, tool_name, schema, **kw
+            )
+            first = requests[0][0]
+            return {k: v for k, v in full.items() if k != first}
+
+    await _seed_jobs(db_session, 4)
+    tagged, failed = await tagger.tag_untagged(db_session, _HalfFails(), batch_size=2)
+    assert tagged == 2
+    assert failed == 2
+
+    jobs = list(await db_session.scalars(select(Job).order_by(Job.external_id)))
+    versions = [j.taxonomy_version for j in jobs]
+    assert versions.count(None) == 2
+    assert versions.count(TAXONOMY_VERSION) == 2
+
+
+async def test_tag_untagged_honors_limit(db_session):
+    """The spend cap. Without it a run either tags everything pending or gets
+    Ctrl-C'd; a full corpus run is real money."""
+    await _seed_jobs(db_session, 5)
+    tagged, _failed = await tagger.tag_untagged(
+        db_session, FakeLLM(), batch_size=20, limit=2
+    )
+    assert tagged == 2
