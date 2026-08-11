@@ -1,0 +1,5 @@
+# Agent-authored planning docs. `linguist-generated` collapses them in GitHub
+# pull-request diffs; `-diff` makes git itself treat them as binary, so
+# `git diff` / `git show` / `--stat` report "Binary files differ" instead of
+# thousands of markdown lines. Use `git diff --text` to read one on purpose.
+docs/superpowers/** linguist-generated=true -diff
