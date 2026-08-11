@@ -48,12 +48,14 @@ async def _seed(db_session):
 
 
 async def _seed_hard_filter_regressions(db_session):
-    """Jobs that pin the unknown-never-excludes rule for the SQL prefilter.
+    """Jobs that pin the hard-preferences-must-be-matched rule for the SQL
+    prefilter.
 
-    `match` jobs satisfy a hard preference outright, `unknown` jobs have a
-    NULL/"unknown" value for the preferred field and must still survive, and
-    `mismatch` jobs have a known, different value and must be dropped. All are
-    open and tagged so only the field under test decides the outcome.
+    `match` jobs satisfy a hard preference outright; `unknown` jobs have a
+    NULL/"unknown" value for the preferred field and `mismatch` jobs have a
+    known, different value — both must be dropped, since a hard preference is
+    an absolute requirement that an unproven facet does not meet. All are open
+    and tagged so only the field under test decides the outcome.
     """
     company = Company(
         name="Globex", source="greenhouse", board_token="globex", industry="fintech"
@@ -94,30 +96,44 @@ async def _seed_hard_filter_regressions(db_session):
     await db_session.commit()
 
 
-async def test_hard_role_family_keeps_unknown_and_drops_known_mismatch(db_session):
+async def test_hard_role_family_drops_both_unknown_and_known_mismatch(db_session):
     await _seed_hard_filter_regressions(db_session)
     prefs = {"role_family": {"values": ["ml_engineering"], "strength": "hard"}}
     rows = await repository.fetch_candidates(db_session, prefs, exclude_urls=set())
     ids = {r["external_id"] for r in rows}
-    # match_family: known match. unknown_family: role_family == "unknown",
-    # never excludes (this is the Finding-1 regression). mismatch_family:
-    # known "sales" mismatch, correctly dropped. The three location-test jobs
-    # all have role_family "sales" too, so a hard role_family filter drops
-    # them the same way it drops mismatch_family.
-    assert ids == {"match_family", "unknown_family"}
+    # Only match_family is a positive match. unknown_family (role_family ==
+    # "unknown") and mismatch_family (known "sales") are both dropped — a hard
+    # preference is an absolute requirement, so unproven is as good as wrong.
+    # The three location-test jobs all have role_family "sales" too, so a hard
+    # role_family filter drops them the same way it drops mismatch_family.
+    assert ids == {"match_family"}
 
 
-async def test_hard_locations_keeps_unknown_and_drops_known_mismatch(db_session):
+async def test_hard_locations_drops_null_city_and_known_mismatch(db_session):
     await _seed_hard_filter_regressions(db_session)
     prefs = {"locations": {"values": ["San Francisco"], "strength": "hard"}}
     rows = await repository.fetch_candidates(db_session, prefs, exclude_urls=set())
     ids = {r["external_id"] for r in rows}
-    # match_location: known match. unknown_location: location_city IS NULL,
-    # never excludes (this is the Finding-1 regression — before the fix this
-    # job was silently dropped, which at dev-corpus scale threw away ~86% of
-    # eligible jobs). Every other seeded job has a known, different city and
-    # is correctly dropped.
-    assert ids == {"match_location", "unknown_location"}
+    # unknown_location has `location_city IS NULL` and is now dropped at the
+    # SQL layer, matching what `passes_hard` does in Python. This is the
+    # specific case the rule inversion was about: on the real corpus 85.7% of
+    # tagged jobs have a NULL city, so a hard location preference is expected
+    # to be genuinely narrow until the ingest tagger populates that column.
+    assert ids == {"match_location"}
+
+
+async def test_hard_filter_drops_a_null_facet_before_python_ever_sees_it(db_session):
+    """The SQL prefilter, not just `passes_hard`, must drop a NULL facet.
+
+    `fetch_candidates` is what decides which rows are hydrated at all, so a
+    row that only Python rejected would still be paid for; more importantly, a
+    prefilter that kept NULLs would contradict the rule it is meant to mirror.
+    """
+    await _seed_hard_filter_regressions(db_session)
+    prefs = {"locations": {"values": ["San Francisco"], "strength": "hard"}}
+    rows = await repository.fetch_candidates(db_session, prefs, exclude_urls=set())
+    assert all(r["location_city"] is not None for r in rows)
+    assert "unknown_location" not in {r["external_id"] for r in rows}
 
 
 async def test_limit_caps_results_in_last_seen_then_url_order(db_session):

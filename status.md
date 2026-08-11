@@ -121,11 +121,17 @@ byte-reproducible from `scripts/dump_fixtures.py`.
 2. **`apply_tags` is batch-scoped** (`apply_tags(session, jobs, tags)`). The
    plan keyed tags by `external_id` alone, which is unique only per board — one
    company's facets could land on another's job.
-3. **The SQL prefilter case-folds and never excludes unknowns.** The plan's
-   `.in_()` dropped `NULL`/`"unknown"` rows that `passes_hard()` keeps. On the
-   real corpus 85.7% of tagged jobs have `location_city IS NULL`, so a hard
-   location preference was discarding six-sevenths of the eligible corpus.
-   `UNKNOWN_SENTINELS` now lives once in `score.py` and the SQL builds from it.
+3. **A hard preference must be positively matched; the SQL prefilter
+   case-folds and mirrors that.** Originally unknown facets never excluded, and
+   the prefilter OR-ed in `NULL`/`"unknown"` to match. That rule is now
+   inverted everywhere: "hard" means "there is no situation in which I would
+   take a job that doesn't meet this", so an unproven facet fails exactly as a
+   mismatch does, in both `passes_hard()` and the SQL. Soft preferences are
+   unchanged — they only ever move the score. The known cost: 85.7% of tagged
+   jobs have `location_city IS NULL`, so a hard location preference is
+   genuinely narrow until the **ingest tagger** populates that column — which
+   is the follow-up, rather than softening the rule with per-facet exceptions.
+   Case-folding (`func.lower`) is still applied so SQL and Python can't drift.
 4. **The relaxation offer is wired up** (`respond → clarify` when results are
    thin), and each hard constraint is offered **at most once** — the first
    wiring looped forever when declined.
@@ -139,6 +145,34 @@ byte-reproducible from `scripts/dump_fixtures.py`.
 
 ### Follow-ups (none block merge)
 
+- **🔺 Fix `location_city` at both ends — the top matcher priority.** Two
+  separate defects, one root cause, and they compound now that a hard
+  preference must be positively matched:
+  1. **The tagger doesn't populate it.** 85.7% of tagged jobs have
+     `location_city IS NULL`, so a hard location preference discards
+     six-sevenths of the eligible corpus. `location_country`/`location_region`
+     are tagged and stored ([`tagger.py:67`]) but matching ignores both —
+     `_JOB_KEY["locations"]` compares against `location_city` alone, so a
+     London job with a known country and a NULL city reads as "unknown"
+     rather than as the mismatch it plainly is.
+  2. **No normalization, so aliases read as genuine mismatches.**
+     `matcher.score._verdict` is case-folded string equality and nothing more.
+     `locations` is the *only* facet that is free text on both sides — every
+     other one is clamped to a shared vocabulary (`tagger.py:60-66`,
+     `classify.py:16`), which is what makes `==` safe for them. So a `"NYC"`
+     preference against a `"New York City"` tag is a mismatch, and under the
+     new hard rule the job is dropped. Unlike a NULL, this is invisible: an
+     alias drop looks exactly like the filter working correctly.
+
+  **Fix upstream, not in `_verdict`:** normalize `location_city` to a
+  canonical key at both write points — `ingest/tagger.py` and
+  `agent/classify.py` — so the existing equality (Python *and* SQL) keeps
+  working untouched, rather than bolting fuzzy matching into the comparison.
+  A small static alias map covers realistic traffic (nyc/manhattan/brooklyn →
+  `new york`; sf/sfo/bay area → `san francisco`; la, dc, sea, atx). Existing
+  tagged rows need a backfill, but it is pure Python over one column — no LLM
+  calls, no budget cost. Do both defects as one piece of work; fixing NULLs
+  without normalization just trades a visible failure for an invisible one.
 - **Delete `seniority.filter_by_seniority`** — now a provable no-op (0 removals
   across all 25 hard level-combinations; stubbing it to identity changed 0/25
   outputs), because `passes_hard` already uses exact case-folded equality. It is

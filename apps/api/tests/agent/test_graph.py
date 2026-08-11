@@ -308,12 +308,17 @@ async def test_relaxation_offer_is_not_repeated_after_being_declined(
 
 # --- Fix round 1, C2: refine_node must not crash on an untagged job --------
 #
-# `role_family` (and the other facet columns) are nullable by design: the
-# matcher's unknown-never-excludes rule means a job with role_family=None
-# legitimately reaches `shown` even under a hard role_family preference. The
-# original `refine_node` built `proposals["role_family"]["values"] = [None]`
-# unconditionally and then `", ".join(...)`-ed over it, raising `TypeError`
-# mid-stream, after results had already been sent to the user.
+# `role_family` (and the other facet columns) are nullable by design, and
+# `passes_hard` only requires a positive match on facets stated as HARD, so a
+# job with role_family=None legitimately reaches `shown` whenever that facet
+# isn't a hard preference. The original `refine_node` built
+# `proposals["role_family"]["values"] = [None]` unconditionally and then
+# `", ".join(...)`-ed over it, raising `TypeError` mid-stream, after results
+# had already been sent to the user.
+#
+# Both tests below therefore state role_family SOFT: a hard one would now
+# legitimately exclude the untagged job, nothing would reach `shown`, and the
+# refine path this covers would never run.
 
 UNTAGGED_JOB = {
     "external_id": "2",
@@ -352,7 +357,7 @@ async def test_refine_on_a_job_with_no_role_family_does_not_crash(monkeypatch, g
             {
                 "intent": "request_jobs",
                 "prefs_stated": {
-                    "role_family": {"values": ["ml_engineering"], "strength": "hard"},
+                    "role_family": {"values": ["ml_engineering"], "strength": "soft"},
                     "locations": {"values": ["San Francisco"], "strength": "soft"},
                     "work_mode": {"values": ["remote"], "strength": "soft"},
                 },
@@ -363,7 +368,9 @@ async def test_refine_on_a_job_with_no_role_family_does_not_crash(monkeypatch, g
     g = graph_module.build_graph(llm, maker, MemorySaver())
 
     first = await _events(g, "show me ML roles in SF")
-    assert any(e["type"] == "result" for e in first)  # unknown never excludes
+    # A soft role_family preference demotes the untagged job but keeps it, so
+    # it reaches `shown` and the refine path below has something to refine on.
+    assert any(e["type"] == "result" for e in first)
 
     # Would previously raise TypeError: sequence item 0: expected str
     # instance, NoneType found.
@@ -394,7 +401,7 @@ async def test_refine_on_a_fully_untagged_job_falls_back_without_crashing(
             {
                 "intent": "request_jobs",
                 "prefs_stated": {
-                    "role_family": {"values": ["ml_engineering"], "strength": "hard"},
+                    "role_family": {"values": ["ml_engineering"], "strength": "soft"},
                     "locations": {"values": ["San Francisco"], "strength": "soft"},
                     "work_mode": {"values": ["remote"], "strength": "soft"},
                 },
@@ -405,6 +412,7 @@ async def test_refine_on_a_fully_untagged_job_falls_back_without_crashing(
     g = graph_module.build_graph(llm, maker, MemorySaver())
 
     first = await _events(g, "show me ML roles in SF")
+    assert any(e["type"] == "result" for e in first)
     second = await _events(
         g,
         "more like that one",

@@ -63,9 +63,10 @@ def _resolve_shown_index(job_ref, shown: list) -> int | None:
 def _known_values(value) -> list:
     """Drop unknown/empty facet values before proposing them.
 
-    Facet columns like `role_family` are nullable by design — the matcher's
-    unknown-never-excludes rule (`matcher.score.passes_hard`) means an
-    untagged job can legitimately reach `shown`, so a job pulled from the DB
+    Facet columns like `role_family` are nullable by design, and
+    `matcher.score.passes_hard` only requires a positive match on facets the
+    user stated as HARD — every other column is free to be NULL, so an
+    untagged job still legitimately reaches `shown`. A job pulled from the DB
     is not LLM-shaped but is still not guaranteed-present the way a value the
     matcher itself computed would be.
     """

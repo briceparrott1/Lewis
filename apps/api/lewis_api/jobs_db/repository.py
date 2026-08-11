@@ -6,7 +6,6 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from lewis_api.agent import prefs_model, taxonomy
-from lewis_api.agent.matcher.score import UNKNOWN_SENTINELS
 from lewis_api.agent.sources.seed import SeedEntry
 from lewis_api.db.models import Company, Job
 
@@ -98,14 +97,6 @@ async def close_missing(
     return result.rowcount
 
 
-# The scalar (text-column) subset of score.UNKNOWN_SENTINELS: `[]` is only
-# meaningful for list facets like skill_tags, which never reach this query, so
-# it's dropped here rather than passed into a text-column IN(...).
-_SCALAR_UNKNOWN = [
-    v for v in UNKNOWN_SENTINELS if v is not None and not isinstance(v, list)
-]
-
-
 def _fold(value):
     """Case-fold a preference value for comparison. Non-strings pass through
     unchanged — the classifier only emits strings today, but a stray non-string
@@ -113,18 +104,21 @@ def _fold(value):
     return value.lower() if isinstance(value, str) else value
 
 
-def _matches_or_unknown(column, values):
-    """Keep rows matching `values` case-insensitively, plus rows where the
-    facet is unknown.
+def _matches(column, values):
+    """Keep only rows matching `values` case-insensitively.
 
-    Mirrors matcher.score._verdict exactly: that function lowercases both
+    This is only ever built for a HARD preference, and a hard preference must
+    be positively matched (matcher.score's rule 1), so NULL/"unknown" rows are
+    dropped here exactly as `passes_hard` would drop them in Python.
+
+    Mirrors matcher.score._verdict on casing: that function lowercases both
     sides before comparing (see its dedicated
     test_locations_matches_free_text_city_case_insensitively), so this must
-    too, or SQL would again silently drop rows the Python layer keeps — this
-    time on casing rather than nullness. Folding is applied uniformly rather
-    than only to location_city: the closed-taxonomy facets (role_family) are
-    already lowercase, so folding them is a harmless no-op, and uniformity
-    means a future facet added here can't reintroduce the asymmetry.
+    too, or SQL would silently drop rows the Python layer keeps. Folding is
+    applied uniformly rather than only to location_city: the closed-taxonomy
+    facets (role_family) are already lowercase, so folding them is a harmless
+    no-op, and uniformity means a future facet added here can't reintroduce
+    the asymmetry.
 
     Tradeoff: `func.lower(column)` cannot use ix_jobs_role_family or
     ix_jobs_location_city. `EXPLAIN (ANALYZE, BUFFERS)` on the real corpus
@@ -135,12 +129,7 @@ def _matches_or_unknown(column, values):
     were scoped to Task 2, not this task — so whoever profiles this later
     should know those indexes exist but aren't hit.
     """
-    folded = [_fold(v) for v in values]
-    return (
-        func.lower(column).in_(folded)
-        | column.is_(None)
-        | func.lower(column).in_(_SCALAR_UNKNOWN)
-    )
+    return func.lower(column).in_([_fold(v) for v in values])
 
 
 # The job columns a candidate row carries. `source` is here because a saved
@@ -173,11 +162,12 @@ async def fetch_candidates(
 ) -> list[dict]:
     """Open, tagged jobs narrowed by the cheap indexed hard filters.
 
-    Only role_family and location_city are pushed into SQL. Everything else is
-    enforced by matcher.score.passes_hard(), so the unknown-never-excludes rule
-    lives in exactly one place — `_matches_or_unknown` mirrors it rather than
-    reimplementing it, so a SQL hard filter never drops a job just because the
-    posting didn't say.
+    Only role_family and location_city are pushed into SQL; everything else is
+    enforced by matcher.score.passes_hard(). Both are pushed only when the
+    preference is HARD, and `_matches` applies the same
+    must-be-positively-matched rule `passes_hard` does, so the SQL prefilter
+    can only ever drop rows Python would have dropped anyway — it narrows the
+    scan, it never decides the outcome.
 
     Ordered by `last_seen_at DESC, url` so that when `limit` does cut the
     result set, the cut is deterministic (freshest postings first) and
@@ -193,10 +183,10 @@ async def fetch_candidates(
     `description` alone is ~5 MB across an unfiltered candidate set, and every
     byte of it was being hydrated and then dropped.
 
-    The hard-filter comparisons in `_matches_or_unknown` are case-insensitive
-    (`func.lower(...)`), which also means they can't use ix_jobs_role_family
-    or ix_jobs_location_city — see that function's docstring for why that
-    tradeoff is accepted rather than worked around with a new index.
+    The hard-filter comparisons in `_matches` are case-insensitive
+    (`func.lower(...)`), which also means they can't use ix_jobs_role_family or
+    ix_jobs_location_city — see that function's docstring for why that tradeoff
+    is accepted rather than worked around with a new index.
     """
     columns = [getattr(Job, f) for f in _ROW_FIELDS]
     query = (
@@ -210,11 +200,11 @@ async def fetch_candidates(
 
     families, strength = prefs_model.get(prefs, "role_family")
     if families and strength == "hard":
-        query = query.where(_matches_or_unknown(Job.role_family, families))
+        query = query.where(_matches(Job.role_family, families))
 
     cities, strength = prefs_model.get(prefs, "locations")
     if cities and strength == "hard":
-        query = query.where(_matches_or_unknown(Job.location_city, cities))
+        query = query.where(_matches(Job.location_city, cities))
 
     if exclude_urls:
         query = query.where(Job.url.notin_(exclude_urls))

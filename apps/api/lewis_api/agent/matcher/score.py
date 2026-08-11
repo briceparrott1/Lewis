@@ -2,9 +2,13 @@
 
 Two rules carry the whole design:
 
-  1. Unknown job facets NEVER exclude — they demote and get labeled. "Absent"
-     is not "negative"; a hard filter on a rarely-stated facet would drop most
-     of the corpus for jobs that may well qualify but didn't say so.
+  1. A HARD preference must be POSITIVELY MATCHED. It means "there is no
+     situation in which I would take a job that doesn't meet this", so an
+     unproven facet isn't good enough: unknown excludes exactly as a mismatch
+     does. The honest cost is that a sparsely-tagged facet drops jobs that
+     might have qualified but never said so — the fix for that is a better
+     tagger, not a softer rule. SOFT preferences are untouched by this: they
+     only ever move the score, where unknown demotes and gets labeled.
   2. Experience only ever scores. Preferences are the sole source of exclusion,
      so a two-YOE user asking for senior roles gets senior roles.
 """
@@ -25,10 +29,11 @@ FACET_WEIGHTS = {
 EXPERIENCE_SKILL_WEIGHT = 1.5
 UNKNOWN_PENALTY = 0.5
 
-# A job facet counts as "the posting didn't say" — never a mismatch — when its
-# value is one of these. `repository.fetch_candidates` reuses this constant to
-# build its SQL prefilter, so the two layers can never drift on what "unknown"
-# means.
+# A job facet counts as "the posting didn't say" when its value is one of
+# these. It earns its own verdict rather than being folded into "mismatched",
+# so a match record stays honest about *why* a facet didn't count — but under
+# rule 1 the two verdicts carry the same consequence for a hard preference.
+# `agent.seniority` reuses this as the single definition of a known value.
 UNKNOWN_SENTINELS = (None, "", "unknown", [])
 
 # Preference field -> the job key it is compared against. Every key here must
@@ -64,12 +69,12 @@ def _verdict(job_value, wanted: list) -> str:
 
 
 def passes_hard(job: dict, prefs: dict) -> bool:
-    """Exclude only on a KNOWN mismatch against a HARD preference."""
+    """Require every HARD preference to be positively matched — unknown fails."""
     for field in _JOB_KEY:
         wanted, strength = prefs_model.get(prefs, field)
         if not wanted or strength != "hard":
             continue
-        if _verdict(_job_value(job, field), wanted) == "mismatched":
+        if _verdict(_job_value(job, field), wanted) != "matched":
             return False
     return True
 
