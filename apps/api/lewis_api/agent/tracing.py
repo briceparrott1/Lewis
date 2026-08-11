@@ -73,6 +73,71 @@ def langfuse_run_config(user_id: str, thread_id: str) -> dict[str, Any]:
         return {}
 
 
+@contextmanager
+def _fail_open(start, fallback):
+    """Enter a Langfuse context manager without ever breaking the caller.
+
+    `start()` opens it. If Langfuse raises there — or later, in teardown — we
+    log and behave as if tracing were unconfigured, yielding `fallback`.
+    Exceptions from the caller's own body propagate untouched.
+    """
+    try:
+        manager = start()
+        entered = manager.__enter__()
+    except Exception:
+        logger.warning(
+            "Langfuse setup failed; continuing without tracing", exc_info=True
+        )
+        yield fallback
+        return
+
+    def close(exc_info):
+        try:
+            manager.__exit__(*exc_info)
+        except Exception:
+            logger.warning("Langfuse teardown failed", exc_info=True)
+
+    try:
+        yield entered
+    except BaseException:
+        close(sys.exc_info())
+        raise
+    else:
+        close((None, None, None))
+
+
+@contextmanager
+def observe_trace(name: str, *, user_id: str):
+    """Open a root trace, attributed to `user_id`, for LLM work outside the graph.
+
+    A chat turn gets its trace — and its user/session attribution — from the
+    LangChain `CallbackHandler` in `langfuse_run_config`. Any other caller of
+    `AnthropicLLM` (resume extraction, say) has no enclosing span, so each
+    `observe_generation` inside it would otherwise land in Langfuse as its own
+    anonymous root trace with no user attached, unattributable after the fact.
+
+    No-op when unconfigured, and fails open if Langfuse itself errors.
+    """
+    if not _enabled():
+        yield
+        return
+
+    def start_span():
+        from langfuse import get_client
+
+        return get_client().start_as_current_observation(as_type="span", name=name)
+
+    def start_attributes():
+        from langfuse import propagate_attributes
+
+        return propagate_attributes(user_id=user_id)
+
+    # Two independently fail-open contexts rather than one combined: if
+    # attribute propagation breaks, the span still opens and closes cleanly.
+    with _fail_open(start_span, None), _fail_open(start_attributes, None):
+        yield
+
+
 class _NoopGeneration:
     def update(self, **_kwargs: Any) -> None:
         pass
@@ -103,31 +168,12 @@ def observe_generation(name: str, model: str, prompt: Any):
         yield _NoopGeneration()
         return
 
-    try:
+    def start():
         from langfuse import get_client
 
-        span_cm = get_client().start_as_current_observation(
+        return get_client().start_as_current_observation(
             as_type="generation", name=name, model=model, input=prompt
         )
-        generation = span_cm.__enter__()
-    except Exception:
-        logger.warning(
-            "Langfuse generation setup failed; continuing without tracing",
-            exc_info=True,
-        )
-        yield _NoopGeneration()
-        return
 
-    try:
-        yield _SafeGeneration(generation)
-    except BaseException:
-        try:
-            span_cm.__exit__(*sys.exc_info())
-        except Exception:
-            logger.warning("Langfuse generation teardown failed", exc_info=True)
-        raise
-    else:
-        try:
-            span_cm.__exit__(None, None, None)
-        except Exception:
-            logger.warning("Langfuse generation teardown failed", exc_info=True)
+    with _fail_open(start, None) as generation:
+        yield _SafeGeneration(generation) if generation else _NoopGeneration()
