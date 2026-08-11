@@ -50,9 +50,12 @@ class Settings(BaseSettings):
     @field_validator("database_url")
     @classmethod
     def _require_async_driver(cls, value: str) -> str:
-        """Railway hands out a bare `postgresql://`; the async stack needs asyncpg."""
-        if value.startswith("postgresql://"):
-            return value.replace("postgresql://", "postgresql+asyncpg://", 1)
+        """Railway hands out a bare `postgresql://`; some providers (Heroku-style)
+        emit the legacy `postgres://` scheme instead. The async stack needs
+        asyncpg either way, or `create_async_engine` crashes at import."""
+        for scheme in ("postgresql://", "postgres://"):
+            if value.startswith(scheme):
+                return "postgresql+asyncpg://" + value[len(scheme) :]
         return value
 
     @field_validator("cors_origins", mode="before")

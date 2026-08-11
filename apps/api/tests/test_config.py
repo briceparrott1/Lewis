@@ -15,6 +15,15 @@ def test_an_already_prefixed_url_is_left_alone():
     assert Settings(database_url=url).database_url == url
 
 
+def test_legacy_postgres_scheme_gains_the_asyncpg_driver():
+    """Heroku-style URLs use the legacy `postgres://` scheme; some providers
+    still emit it. Left unnormalized, `create_async_engine` crashes at import
+    with `NoSuchModuleError` — the exact class of crash-loop this exists to
+    prevent."""
+    settings = Settings(database_url="postgres://u:p@host:5432/lewis")
+    assert settings.database_url == "postgresql+asyncpg://u:p@host:5432/lewis"
+
+
 def test_cors_origins_default_to_empty_for_local_development():
     # Read the class default, not an instance: an instance would pick up the
     # developer's own .env and make this test machine-dependent.

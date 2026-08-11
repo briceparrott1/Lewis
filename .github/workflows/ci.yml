@@ -101,3 +101,7 @@ jobs:
       # Context is apps/api, matching the Root Directory Railway builds from.
       # Built, never pushed — this is a compile check for the image.
       - run: docker build -t lewis-api:ci apps/api
+      # A build succeeding doesn't prove the app boots — the original Railway
+      # incident was an import-time crash, not a build failure. Import the
+      # app module with no env vars set (matches an unconfigured deploy).
+      - run: docker run --rm lewis-api:ci /app/.venv/bin/python -c "import lewis_api.main"
