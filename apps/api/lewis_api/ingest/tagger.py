@@ -22,7 +22,10 @@ _SYSTEM = (
     "Tag each job posting with facets drawn ONLY from the allowed values in the "
     "schema. Use 'unknown' when the posting gives no clear signal — never guess. "
     "skill_tags: include only skills the posting explicitly mentions. "
-    "Return one entry per job, echoing its external_id."
+    "Return one entry per job, echoing its external_id.\n\n"
+    + taxonomy.LOCATION_FORMAT
+    + "\nFor location fields specifically, return null only when the posting "
+    "truly gives no signal — do not omit the field."
 )
 
 _ENUM_FIELDS = {

@@ -50,7 +50,8 @@ _SYSTEM = (
     "prefs_stated: only fields the user actually expressed this turn. Mark "
     "strength 'hard' for dealbreakers ('must be', 'only', 'nothing but') and "
     "'soft' for leanings ('prefer', 'ideally', 'would like').\n"
-    "prefs_retracted: field names the user withdrew ('actually, not New York')."
+    "prefs_retracted: field names the user withdrew ('actually, not New York').\n\n"
+    + taxonomy.LOCATION_FORMAT
 )
 
 
