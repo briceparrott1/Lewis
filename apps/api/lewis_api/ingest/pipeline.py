@@ -36,6 +36,7 @@ async def ingest_boards(
     llm,
     *,
     batch_size: int = 20,
+    max_tag: int | None = None,
 ) -> IngestReport:
     report = IngestReport()
     swept_company_ids: list = []
@@ -62,6 +63,6 @@ async def ingest_boards(
         session, swept_company_ids, seen_urls
     )
     report.jobs_tagged, report.jobs_tag_failed = await tag_untagged(
-        session, llm, batch_size=batch_size
+        session, llm, batch_size=batch_size, limit=max_tag
     )
     return report

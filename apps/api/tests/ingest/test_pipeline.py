@@ -46,6 +46,10 @@ A = SeedEntry(company="A", source="greenhouse", board_token="a", industry="devto
 B = SeedEntry(company="B", source="ashby", board_token="b", industry="fintech")
 
 
+async def _fetch_nothing(entry):
+    return []
+
+
 def _posting(company, external_id, url):
     return {
         "source": company.source,
@@ -92,3 +96,17 @@ async def test_a_failed_board_does_not_close_its_jobs(db_session):
     by_url = {j.url: j for j in (await db_session.scalars(select(Job))).all()}
     assert by_url["https://x.com/a/1"].is_open is True
     assert by_url["https://x.com/b/1"].is_open is False
+
+
+async def test_max_tag_caps_what_one_run_tags(db_session, monkeypatch):
+    """A full-corpus tagging run is real money. --max-tag is what lets a
+    sample be tagged and its quality measured before the rest is committed."""
+    seen = {}
+
+    async def fake_tag_untagged(session, llm, *, batch_size=20, limit=None):
+        seen["limit"] = limit
+        return 0, 0
+
+    monkeypatch.setattr(pipeline, "tag_untagged", fake_tag_untagged)
+    await pipeline.ingest_boards(db_session, [], _fetch_nothing, object(), max_tag=200)
+    assert seen["limit"] == 200

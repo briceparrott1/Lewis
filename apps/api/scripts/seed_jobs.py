@@ -1,7 +1,8 @@
 """One-off corpus seed. Run once — this spends real API budget.
 
-uv run python scripts/seed_jobs.py --boards 90
-uv run python scripts/seed_jobs.py --dry-run     # fetch + upsert, no tagging
+uv run python scripts/seed_jobs.py --boards 252
+uv run python scripts/seed_jobs.py --dry-run          # fetch + upsert, no tagging
+uv run python scripts/seed_jobs.py --max-tag 200      # tag a sample, then stop
 """
 
 import argparse
@@ -28,7 +29,7 @@ class _NoopLLM:
         return {}
 
 
-async def main(boards: int, dry_run: bool) -> None:
+async def main(boards: int, dry_run: bool, max_tag: int | None) -> None:
     entries = load_seed()[:boards]
     failed_tokens: list[str] = []
 
@@ -48,7 +49,9 @@ async def main(boards: int, dry_run: bool) -> None:
 
         llm = _NoopLLM() if dry_run else AnthropicLLM()
         async with async_session_maker() as session:
-            report = await ingest_boards(session, entries, fetch_one, llm)
+            report = await ingest_boards(
+                session, entries, fetch_one, llm, max_tag=max_tag
+            )
 
     print(report)
 
@@ -79,5 +82,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--boards", type=int, default=90)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--max-tag",
+        type=int,
+        default=None,
+        help="Cap how many jobs this run tags. Tagging costs real money; use "
+        "this to tag a sample and check its quality before committing the "
+        "rest of the budget.",
+    )
     args = parser.parse_args()
-    asyncio.run(main(args.boards, args.dry_run))
+    asyncio.run(main(args.boards, args.dry_run, args.max_tag))
