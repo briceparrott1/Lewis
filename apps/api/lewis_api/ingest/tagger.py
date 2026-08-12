@@ -10,7 +10,7 @@ import logging
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from lewis_api.agent import taxonomy
@@ -52,10 +52,10 @@ def build_batch_prompt(jobs: list[Job]) -> tuple[str, str]:
     fetched, stored, and then never shown to the model, which is why `facets`
     came back empty on every job.
 
-    `description` is not truncated here. The fetchers already cap it at 8,000
-    characters on the way in, and comp, visa, and years-of-experience language
-    usually appears late in a posting, so a second slice here just hides the
-    fields the schema is asking for.
+    `description` is not truncated here. `posting_to_row` already caps it at
+    8,000 characters when the row is stored, and comp, visa, and
+    years-of-experience language usually appears late in a posting, so a
+    second slice here just hides the fields the schema is asking for.
     """
     compact = [
         {
@@ -199,8 +199,18 @@ async def tag_untagged(
         | (Job.taxonomy_version < taxonomy.TAXONOMY_VERSION)
     )
     if limit is not None:
-        id_query = id_query.limit(limit)
+        # A capped run is a sample the operator uses to gate the full
+        # budget on — heap order would hand back 2-3 boards' worth of jobs
+        # instead of a representative slice, and a sample that isn't
+        # representative can't gate a budget decision. The uncapped path
+        # skips the sort cost since it takes every pending row anyway.
+        id_query = id_query.order_by(func.random()).limit(limit)
     pending = [(row.id, row.external_id) for row in await session.execute(id_query)]
+    logger.info(
+        "tag_untagged: %d pending job(s), tagging to taxonomy_version=%d",
+        len(pending),
+        taxonomy.TAXONOMY_VERSION,
+    )
 
     schema = {
         "type": "object",
@@ -232,9 +242,16 @@ async def tag_untagged(
         )
     except Exception:
         # Fail open for the whole submission: nothing was written, so every
-        # row keeps its stale version and retries on the next run.
+        # row keeps its stale version and retries on the next run. This can
+        # raise after submission too — during polling or result collection —
+        # in which case the batch was already submitted and billed, and a
+        # naive rerun pays for it twice.
         logger.warning(
-            "batch submission failed (%d requests)", len(requests), exc_info=True
+            "batch processing failed (%d requests) — if this happened after "
+            "submission (polling or result collection), the batch may "
+            "already be billed; rerunning will resubmit and pay again",
+            len(requests),
+            exc_info=True,
         )
         return 0, sum(len(ids) for ids in ids_by_batch.values())
 

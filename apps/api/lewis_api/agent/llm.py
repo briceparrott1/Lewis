@@ -90,6 +90,13 @@ class AnthropicLLM:
         request errored, expired, or was canceled, and the caller should leave
         those rows alone to retry on the next run.
 
+        Failure modes: a batch that never reaches `ended` before
+        `timeout_seconds` raises `TimeoutError` rather than returning partial
+        results. A failure during polling or result collection (as opposed to
+        submission) happens *after* the batch has already been submitted and
+        billed — the caller cannot tell from the exception alone which stage
+        failed.
+
         Not traced through `observe_generation`: that helper models one
         request/response pair, and a batch is neither. Per-request usage is
         logged instead.

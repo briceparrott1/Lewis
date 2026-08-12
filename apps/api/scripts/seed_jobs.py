@@ -1,8 +1,8 @@
 """One-off corpus seed. Run once — this spends real API budget.
 
 uv run python scripts/seed_jobs.py --boards 252
-uv run python scripts/seed_jobs.py --dry-run          # fetch + upsert, no tagging
-uv run python scripts/seed_jobs.py --max-tag 200      # tag a sample, then stop
+uv run python scripts/seed_jobs.py --dry-run                    # fetch + upsert, no tagging
+uv run python scripts/seed_jobs.py --boards 0 --max-tag 200     # tag a sample, then stop
 """
 
 import argparse
@@ -22,9 +22,6 @@ logging.basicConfig(level=logging.INFO)
 
 
 class _NoopLLM:
-    async def structured(self, system, user, tool_name, schema):
-        return {"tags": []}
-
     async def structured_batch(self, requests, tool_name, schema, **kw):
         return {}
 
@@ -50,7 +47,16 @@ async def main(boards: int, dry_run: bool, max_tag: int | None) -> None:
         llm = _NoopLLM() if dry_run else AnthropicLLM()
         async with async_session_maker() as session:
             report = await ingest_boards(
-                session, entries, fetch_one, llm, max_tag=max_tag
+                session,
+                entries,
+                fetch_one,
+                llm,
+                # _NoopLLM.structured_batch returns {}, so on a dry run
+                # tag_untagged would see every pending job as missing from
+                # the result and count it as failed. limit=0 short-circuits
+                # tag_untagged before it calls the LLM at all, giving a
+                # clean (0, 0) instead of a false "everything failed".
+                max_tag=0 if dry_run else max_tag,
             )
 
     print(report)
