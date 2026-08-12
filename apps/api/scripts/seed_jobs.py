@@ -1,7 +1,8 @@
 """One-off corpus seed. Run once — this spends real API budget.
 
-uv run python scripts/seed_jobs.py --boards 90
-uv run python scripts/seed_jobs.py --dry-run     # fetch + upsert, no tagging
+uv run python scripts/seed_jobs.py --boards 252
+uv run python scripts/seed_jobs.py --dry-run                    # fetch + upsert, no tagging
+uv run python scripts/seed_jobs.py --boards 0 --max-tag 200     # tag a sample, then stop
 """
 
 import argparse
@@ -21,11 +22,11 @@ logging.basicConfig(level=logging.INFO)
 
 
 class _NoopLLM:
-    async def structured(self, system, user, tool_name, schema):
-        return {"tags": []}
+    async def structured_batch(self, requests, tool_name, schema, **kw):
+        return {}
 
 
-async def main(boards: int, dry_run: bool) -> None:
+async def main(boards: int, dry_run: bool, max_tag: int | None) -> None:
     entries = load_seed()[:boards]
     failed_tokens: list[str] = []
 
@@ -45,7 +46,18 @@ async def main(boards: int, dry_run: bool) -> None:
 
         llm = _NoopLLM() if dry_run else AnthropicLLM()
         async with async_session_maker() as session:
-            report = await ingest_boards(session, entries, fetch_one, llm)
+            report = await ingest_boards(
+                session,
+                entries,
+                fetch_one,
+                llm,
+                # _NoopLLM.structured_batch returns {}, so on a dry run
+                # tag_untagged would see every pending job as missing from
+                # the result and count it as failed. limit=0 short-circuits
+                # tag_untagged before it calls the LLM at all, giving a
+                # clean (0, 0) instead of a false "everything failed".
+                max_tag=0 if dry_run else max_tag,
+            )
 
     print(report)
 
@@ -76,5 +88,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--boards", type=int, default=90)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--max-tag",
+        type=int,
+        default=None,
+        help="Cap how many jobs this run tags. Tagging costs real money; use "
+        "this to tag a sample and check its quality before committing the "
+        "rest of the budget.",
+    )
     args = parser.parse_args()
-    asyncio.run(main(args.boards, args.dry_run))
+    asyncio.run(main(args.boards, args.dry_run, args.max_tag))

@@ -10,7 +10,7 @@ import logging
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from lewis_api.agent import taxonomy
@@ -22,7 +22,10 @@ _SYSTEM = (
     "Tag each job posting with facets drawn ONLY from the allowed values in the "
     "schema. Use 'unknown' when the posting gives no clear signal — never guess. "
     "skill_tags: include only skills the posting explicitly mentions. "
-    "Return one entry per job, echoing its external_id."
+    "Return one entry per job, echoing its external_id.\n\n"
+    + taxonomy.LOCATION_FORMAT
+    + "\nFor location fields specifically, return null only when the posting "
+    "truly gives no signal — do not omit the field."
 )
 
 _ENUM_FIELDS = {
@@ -42,16 +45,43 @@ _SPARSE_FIELDS = (
 
 
 def build_batch_prompt(jobs: list[Job]) -> tuple[str, str]:
+    """Project a batch of jobs into the tagger's input payload.
+
+    `compensation` is here because the schema asks for comp_min/comp_max and
+    the Ashby fetcher pays to request it (`?includeCompensation=true`) — it was
+    fetched, stored, and then never shown to the model, which is why `facets`
+    came back empty on every job.
+
+    `description` is not truncated here. `posting_to_row` already caps it at
+    8,000 characters when the row is stored, and comp, visa, and
+    years-of-experience language usually appears late in a posting, so a
+    second slice here just hides the fields the schema is asking for.
+    """
     compact = [
         {
             "external_id": j.external_id,
             "title": j.title,
             "location": j.location_raw,
-            "description": (j.description or "")[:600],
+            "compensation": j.compensation_raw,
+            "description": j.description or "",
         }
         for j in jobs
     ]
     return _SYSTEM, "Jobs:\n" + json.dumps(compact)
+
+
+def _clean_location(value) -> str | None:
+    """Coerce one free-text location field to a trimmed string or None.
+
+    The enum fields are coerced to "unknown" and skill_tags is filtered against
+    the taxonomy; location had no equivalent, so a non-string survived `_clean`
+    and failed at commit() instead — taking the whole batch's tags with it.
+    Casing is left alone: both `matcher.score._verdict` and the SQL prefilter
+    case-fold, so it only affects display.
+    """
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
 
 
 def _clean(tag: dict) -> dict:
@@ -65,7 +95,7 @@ def _clean(tag: dict) -> dict:
         skill_tags = []
     out["skill_tags"] = [s for s in skill_tags if s in taxonomy.SKILLS]
     for field in ("location_city", "location_region", "location_country"):
-        out[field] = tag.get(field)
+        out[field] = _clean_location(tag.get(field))
     out["facets"] = {f: tag[f] for f in _SPARSE_FIELDS if tag.get(f) is not None}
     return out
 
@@ -151,8 +181,12 @@ async def tag_untagged(
     *,
     batch_size: int = 20,
     limit: int | None = None,
-) -> int:
-    """Tag every job whose taxonomy_version is stale. Fail-open per batch.
+) -> tuple[int, int]:
+    """Tag every job whose taxonomy_version is stale. Returns (tagged, failed).
+
+    Submitted as one Message Batch — half price, and tagging has no latency
+    requirement. Fail-open is unchanged: a request that doesn't come back
+    leaves its rows at their stale version to retry on the next run.
 
     Only (id, external_id) pairs are loaded up front — enough to batch
     without collisions — and each batch's `Job` rows are loaded fresh right
@@ -165,8 +199,18 @@ async def tag_untagged(
         | (Job.taxonomy_version < taxonomy.TAXONOMY_VERSION)
     )
     if limit is not None:
-        id_query = id_query.limit(limit)
+        # A capped run is a sample the operator uses to gate the full
+        # budget on — heap order would hand back 2-3 boards' worth of jobs
+        # instead of a representative slice, and a sample that isn't
+        # representative can't gate a budget decision. The uncapped path
+        # skips the sort cost since it takes every pending row anyway.
+        id_query = id_query.order_by(func.random()).limit(limit)
     pending = [(row.id, row.external_id) for row in await session.execute(id_query)]
+    logger.info(
+        "tag_untagged: %d pending job(s), tagging to taxonomy_version=%d",
+        len(pending),
+        taxonomy.TAXONOMY_VERSION,
+    )
 
     schema = {
         "type": "object",
@@ -174,40 +218,73 @@ async def tag_untagged(
         "required": ["tags"],
     }
 
-    tagged = 0
-    for id_batch in _batch_pending_ids(pending, batch_size):
+    id_batches = _batch_pending_ids(pending, batch_size)
+    ids_by_batch: dict[str, list[uuid.UUID]] = {}
+    requests: list[tuple[str, str, str]] = []
+    for index, id_batch in enumerate(id_batches):
         jobs = list(await session.scalars(select(Job).where(Job.id.in_(id_batch))))
-        system, user = build_batch_prompt(jobs)
-        try:
-            result = await llm.structured(
-                system=system, user=user, tool_name="tag_jobs", schema=schema
-            )
-        except Exception:
-            # Fail open: these rows keep a stale version and retry next run.
-            # The LLM call never touches the DB, so there's nothing to roll
-            # back.
-            logger.warning(
-                "tagging batch failed: LLM request error (%d jobs)",
-                len(jobs),
-                exc_info=True,
-            )
+        if not jobs:
             continue
+        custom_id = f"batch-{index}"
+        ids_by_batch[custom_id] = id_batch
+        system, user = build_batch_prompt(jobs)
+        requests.append((custom_id, system, user))
 
+    if not requests:
+        # Nothing pending. Guarantees zero LLM interaction rather than
+        # relying on `llm.structured_batch` to short-circuit an empty list
+        # itself.
+        return 0, 0
+
+    try:
+        results = await llm.structured_batch(
+            requests, tool_name="tag_jobs", schema=schema
+        )
+    except Exception:
+        # Fail open for the whole submission: nothing was written, so every
+        # row keeps its stale version and retries on the next run. This can
+        # raise after submission too — during polling or result collection —
+        # in which case the batch was already submitted and billed, and a
+        # naive rerun pays for it twice.
+        logger.warning(
+            "batch processing failed (%d requests) — if this happened after "
+            "submission (polling or result collection), the batch may "
+            "already be billed; rerunning will resubmit and pay again",
+            len(requests),
+            exc_info=True,
+        )
+        return 0, sum(len(ids) for ids in ids_by_batch.values())
+
+    tagged = failed = 0
+    for custom_id, id_batch in ids_by_batch.items():
+        result = results.get(custom_id)
+        if result is None:
+            # Errored, expired, or canceled. Leave the rows stale.
+            failed += len(id_batch)
+            continue
         try:
-            tagged += await apply_tags(session, jobs, result.get("tags", []))
+            # Reloaded fresh here, inside this try, rather than reused from
+            # the prompt-building loop above: a rollback below expires every
+            # ORM object already loaded into the session, including rows for
+            # batches still to come, and this reload's own autoflush can be
+            # where a prior batch's staged write actually fails. Loading
+            # here — not before the try — keeps both inside the catch.
+            jobs = list(await session.scalars(select(Job).where(Job.id.in_(id_batch))))
+            applied = await apply_tags(session, jobs, result.get("tags", []))
+            tagged += applied
+            # `apply_tags` returns fewer than `len(id_batch)` when the model
+            # omits or mismatches some jobs in the request (e.g. output
+            # truncation) — those rows stay stale and must still be counted,
+            # or `tagged + failed` silently undercounts `pending`.
+            failed += len(id_batch) - applied
         except Exception:
-            # This stage does touch the DB — the commit itself can fail
-            # (e.g. a real Postgres error), which poisons the transaction
-            # for anything else run on this session. Roll back so the
-            # session comes out usable. Safe to do here: `jobs` was loaded
-            # fresh for this batch alone and is discarded on `continue`, so
-            # expiring it costs nothing, and the next batch loads its own
-            # rows against a clean transaction.
+            # The commit itself can fail and poison the transaction for every
+            # batch that follows. Roll back so the session comes out usable.
             await session.rollback()
+            failed += len(id_batch)
             logger.warning(
                 "tagging batch failed: could not apply tags (%d jobs)",
-                len(jobs),
+                len(id_batch),
                 exc_info=True,
             )
-            continue
-    return tagged
+    return tagged, failed

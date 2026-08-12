@@ -33,7 +33,7 @@ async def fetch_greenhouse(token: str, client: httpx.AsyncClient) -> list[Job]:
                 url=item["absolute_url"],
                 posted_at=item.get("updated_at"),
                 compensation=None,
-                description=_strip_html(item.get("content"))[:2000],
+                description=_strip_html(item.get("content")),
             )
         )
     return jobs

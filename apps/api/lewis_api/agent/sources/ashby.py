@@ -23,7 +23,7 @@ async def fetch_ashby(org: str, client: httpx.AsyncClient) -> list[Job]:
                 url=item["jobUrl"],
                 posted_at=item.get("publishedAt"),
                 compensation=comp.get("summary") if isinstance(comp, dict) else None,
-                description=(item.get("descriptionPlain") or "")[:2000],
+                description=(item.get("descriptionPlain") or ""),
             )
         )
     return jobs

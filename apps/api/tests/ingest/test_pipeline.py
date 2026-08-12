@@ -16,29 +16,38 @@ class FakeLLM:
     def __init__(self):
         self.calls = 0
 
-    async def structured(self, system, user, tool_name, schema):
+    async def structured_batch(
+        self, requests, tool_name, schema, *, poll_seconds=30, timeout_seconds=86_400
+    ):
         self.calls += 1
         import json
 
-        ids = [j["external_id"] for j in json.loads(user.split("Jobs:\n", 1)[1])]
-        return {
-            "tags": [
-                {
-                    "external_id": i,
-                    "role_family": "backend_engineering",
-                    "seniority": "senior",
-                    "work_mode": "remote",
-                    "employment_type": "full_time",
-                    "skill_tags": ["go", "postgres"],
-                    "comp_min": 180000,
-                }
-                for i in ids
-            ]
-        }
+        out = {}
+        for custom_id, _system, user in requests:
+            ids = [j["external_id"] for j in json.loads(user.split("Jobs:\n", 1)[1])]
+            out[custom_id] = {
+                "tags": [
+                    {
+                        "external_id": i,
+                        "role_family": "backend_engineering",
+                        "seniority": "senior",
+                        "work_mode": "remote",
+                        "employment_type": "full_time",
+                        "skill_tags": ["go", "postgres"],
+                        "comp_min": 180000,
+                    }
+                    for i in ids
+                ]
+            }
+        return out
 
 
 A = SeedEntry(company="A", source="greenhouse", board_token="a", industry="devtools")
 B = SeedEntry(company="B", source="ashby", board_token="b", industry="fintech")
+
+
+async def _fetch_nothing(entry):
+    return []
 
 
 def _posting(company, external_id, url):
@@ -87,3 +96,17 @@ async def test_a_failed_board_does_not_close_its_jobs(db_session):
     by_url = {j.url: j for j in (await db_session.scalars(select(Job))).all()}
     assert by_url["https://x.com/a/1"].is_open is True
     assert by_url["https://x.com/b/1"].is_open is False
+
+
+async def test_max_tag_caps_what_one_run_tags(db_session, monkeypatch):
+    """A full-corpus tagging run is real money. --max-tag is what lets a
+    sample be tagged and its quality measured before the rest is committed."""
+    seen = {}
+
+    async def fake_tag_untagged(session, llm, *, batch_size=20, limit=None):
+        seen["limit"] = limit
+        return 0, 0
+
+    monkeypatch.setattr(pipeline, "tag_untagged", fake_tag_untagged)
+    await pipeline.ingest_boards(db_session, [], _fetch_nothing, object(), max_tag=200)
+    assert seen["limit"] == 200

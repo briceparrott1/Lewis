@@ -13,6 +13,18 @@ from lewis_api.agent.seniority import LADDER
 
 TAXONOMY_VERSION = 1
 
+# The one facet with no closed vocabulary on either side. `matcher.score._verdict`
+# compares locations by case-folded string equality, so a "NYC" preference is a
+# mismatch against a "New York City" tag — there is no alias table behind it.
+# Both generators are therefore constrained at the prompt instead, from this one
+# string, so the tagger and the classifier cannot drift apart.
+LOCATION_FORMAT = (
+    "Location format: write every place name in full English, with no "
+    "abbreviations and no state or country suffix on the city. "
+    'Use "New York" (not "NYC" or "New York City"), "San Francisco" (not "SF"), '
+    '"California" (not "CA"), "United States" (not "US" or "USA").'
+)
+
 ROLE_FAMILIES = frozenset(
     {
         "backend_engineering",
@@ -196,5 +208,12 @@ def job_facet_schema() -> dict:
             "work_mode",
             "employment_type",
             "skill_tags",
+            # Required, but still nullable. Optional+nullable let the model
+            # drop the field silently, and 88.3% of real tagger output did
+            # exactly that. An explicit null still means "the posting didn't
+            # say"; it just has to be stated.
+            "location_city",
+            "location_region",
+            "location_country",
         ],
     }
