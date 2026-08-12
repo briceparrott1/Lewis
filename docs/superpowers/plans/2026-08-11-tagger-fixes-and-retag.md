@@ -12,7 +12,7 @@
 
 - Formatting: Black (88 cols), imports sorted by Ruff. `uv run ruff check .` and `uv run black --check .` must pass.
 - Every task ends with `uv run pytest -q` green from `apps/api`. Baseline at plan start: **245 passed**.
-- Description cap is **8,000 characters**, applied in the two fetchers and in `posting_to_row`. Not unbounded.
+- Description cap is **8,000 characters**, applied in `posting_to_row` only. Not unbounded. (Task 4 originally applied it in the two fetchers as well; that made `posting_to_row`'s truncation warning unreachable, since the fetchers had already clipped to exactly the cap. Superseded mid-plan — the fetchers no longer truncate.)
 - Tagger model is `claude-haiku-4-5-20251001` — $1/M input, $5/M output, 200K context. Batch size stays **20**.
 - `TAXONOMY_VERSION` stays at **1** for Tasks 1–7. It becomes **2** only in Task 8.
 - Do **not** add `cache_control` anywhere in the tagger. The system prompt is ~50 tokens against Haiku 4.5's 4,096-token minimum cacheable prefix, so it would silently do nothing.
