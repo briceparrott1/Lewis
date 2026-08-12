@@ -2,6 +2,64 @@
 
 **As of 2026-08-11** | Repo: https://github.com/briceparrott1/Lewis | Branch: `main`
 
+## 🟡 Tagger fixes — merged pending; the re-tag is NOT done
+
+`fix/tagger-and-retag` fixes the job tagger. **Nothing changes for users until
+the ops runbook runs** — the corpus is still tagged by the old tagger.
+
+- **Spec:** `docs/superpowers/specs/2026-08-11-tagger-fixes-and-retag-design.md`
+- **Plan:** `docs/superpowers/plans/2026-08-11-tagger-fixes-and-retag.md` (8 tasks; 1–7 shipped, **Task 8 blocked on the re-tag**)
+- **Method:** `superpowers:subagent-driven-development` — fresh subagent per task,
+  per-task review, one whole-branch review on Opus, one fix wave.
+
+### What was actually broken
+
+Measured from the golden fixture (60 real tagger outputs), not inferred:
+`facets` (comp/years/visa) empty on **100%**, `location_city` null **88.3%**,
+`skill_tags` empty **75%**, `work_mode` unknown **43.3%**. Causes:
+
+1. The schema asked for compensation and the Ashby fetcher paid to fetch it —
+   but `build_batch_prompt` never sent `compensation_raw`. Hence 100%.
+2. Location fields were optional in the schema *and* unvalidated in `_clean`,
+   while `_SYSTEM` said "never guess" — omission was the only way to comply.
+3. Descriptions were truncated three times over: 2,000 in each fetcher, 4,000
+   in `posting_to_row`, 600 in the prompt. Comp/visa/years sit late in a posting.
+4. No spend cap and no failure counter, so a run couldn't be sampled and the
+   report couldn't tell "tagged everything" from "tagged what didn't fail."
+
+### Decisions worth not re-litigating
+
+1. **Location is LLM-extracted, not deterministically parsed.** Both extractors
+   are pinned to one shared `taxonomy.LOCATION_FORMAT` string instead of an
+   alias map. Weaker than a shared vocabulary and deliberately so — measure
+   first (runbook step 5), add a normalizer only if the prompt rule doesn't hold.
+2. **The 8,000-char cap lives ONLY in `posting_to_row`.** It was originally in
+   the fetchers too; that made the truncation warning unreachable, since the
+   fetchers had already clipped to exactly the cap. Also removed the
+   `agent/sources → jobs_db` import.
+3. **Tagging goes through the Message Batches API** — 50% off, and it is what
+   makes full descriptions affordable (~$10–15 instead of ~$20–30).
+4. **`TAXONOMY_VERSION` is still 1.** It cannot be bumped until the corpus is
+   re-tagged: `test_fixture_corpus.py` asserts the fixture and the constant
+   agree, and `dump_fixtures.py` reads from a live DB. Task 8 is that PR.
+5. **Accepted outage.** Bumping the version makes `fetch_candidates` return
+   nothing until the re-tag completes. Fine — no users.
+6. **`work_mode` has no direct fix here.** It improves only via the longer
+   description, so expect it to move least. `facets` is the sharp gate.
+
+### The re-tag has NOT run — read the runbook before spending
+
+The plan's Ops Runbook is the sequence, against the Railway production DB.
+Two things there will cost real money if skipped: step 6 needs the local
+uncommitted `TAXONOMY_VERSION = 2` applied (otherwise every row is stamped v1
+and the budget is spent twice), and step 6 must be run as a `--max-tag 4000`
+loop (one submission would carry ~140 MB against a 256 MB ceiling).
+
+**162 of the 252 seed boards have never been fetched** — the original seed ran
+`--boards 90`. Fetching is free.
+
+---
+
 ## 🚀 Lewis is DEPLOYED — https://talkwithlewis.com
 
 SPA on Vercel at the apex (`www` 307s to it); API on Railway at
@@ -145,34 +203,13 @@ byte-reproducible from `scripts/dump_fixtures.py`.
 
 ### Follow-ups (none block merge)
 
-- **🔺 Fix `location_city` at both ends — the top matcher priority.** Two
-  separate defects, one root cause, and they compound now that a hard
-  preference must be positively matched:
-  1. **The tagger doesn't populate it.** 85.7% of tagged jobs have
-     `location_city IS NULL`, so a hard location preference discards
-     six-sevenths of the eligible corpus. `location_country`/`location_region`
-     are tagged and stored ([`tagger.py:67`]) but matching ignores both —
-     `_JOB_KEY["locations"]` compares against `location_city` alone, so a
-     London job with a known country and a NULL city reads as "unknown"
-     rather than as the mismatch it plainly is.
-  2. **No normalization, so aliases read as genuine mismatches.**
-     `matcher.score._verdict` is case-folded string equality and nothing more.
-     `locations` is the *only* facet that is free text on both sides — every
-     other one is clamped to a shared vocabulary (`tagger.py:60-66`,
-     `classify.py:16`), which is what makes `==` safe for them. So a `"NYC"`
-     preference against a `"New York City"` tag is a mismatch, and under the
-     new hard rule the job is dropped. Unlike a NULL, this is invisible: an
-     alias drop looks exactly like the filter working correctly.
-
-  **Fix upstream, not in `_verdict`:** normalize `location_city` to a
-  canonical key at both write points — `ingest/tagger.py` and
-  `agent/classify.py` — so the existing equality (Python *and* SQL) keeps
-  working untouched, rather than bolting fuzzy matching into the comparison.
-  A small static alias map covers realistic traffic (nyc/manhattan/brooklyn →
-  `new york`; sf/sfo/bay area → `san francisco`; la, dc, sea, atx). Existing
-  tagged rows need a backfill, but it is pure Python over one column — no LLM
-  calls, no budget cost. Do both defects as one piece of work; fixing NULLs
-  without normalization just trades a visible failure for an invisible one.
+- **🟡 `location_city` — tagger half DONE, re-tag pending.** The two defects
+  (tagger never populated it; no normalization, so `"NYC"` read as a mismatch
+  against `"New York City"`) are fixed in code on `fix/tagger-and-retag`.
+  Resolved *not* with an alias map but by constraining both LLM extractors at
+  the prompt from one shared `taxonomy.LOCATION_FORMAT`, plus making the three
+  location fields `required` in the tagger's schema and validating them in
+  `_clean`. **No corpus benefit until the re-tag runs** — see the section below.
 - **Delete `seniority.filter_by_seniority`** — now a provable no-op (0 removals
   across all 25 hard level-combinations; stubbing it to identity changed 0/25
   outputs), because `passes_hard` already uses exact case-folded equality. It is
