@@ -1280,6 +1280,8 @@ cd apps/api && uv run python scripts/seed_jobs.py --boards 252 --dry-run
 
 Check the printed report for `BOARDS FAILED TO FETCH`. Dead tokens accumulate — if the count is high, re-validate with `uv run python scripts/validate_seed_companies.py` before continuing.
 
+Note for step 5: `upsert_jobs` refreshes `title`, `location_raw`, and `description` on conflict, but **not** `compensation_raw` — a job already in the database keeps whatever compensation it was first fetched with. If `no_facets` is still non-trivial after step 5, this re-fetch is not the explanation; don't assume comp was refreshed just because the row was.
+
 **2. Measure what a real batch costs, before spending anything.**
 
 ```bash
@@ -1288,16 +1290,23 @@ import anthropic, asyncio, json
 from sqlalchemy import select
 from lewis_api.db.base import async_session_maker
 from lewis_api.db.models import Job
+from lewis_api.agent import taxonomy
 from lewis_api.ingest.tagger import build_batch_prompt
 
 async def main():
     async with async_session_maker() as s:
         jobs = list(await s.scalars(select(Job).limit(20)))
     system, user = build_batch_prompt(jobs)
+    schema = {
+        'type': 'object',
+        'properties': {'tags': {'type': 'array', 'items': taxonomy.job_facet_schema()}},
+        'required': ['tags'],
+    }
     r = anthropic.Anthropic().messages.count_tokens(
         model='claude-haiku-4-5-20251001',
         system=system,
         messages=[{'role':'user','content':user}],
+        tools=[{'name': 'tag_jobs', 'description': 'tag_jobs', 'input_schema': schema}],
     )
     print('input tokens for 20 jobs:', r.input_tokens)
     print('est. batches for 15,500 jobs:', 15500//20)
@@ -1305,7 +1314,9 @@ asyncio.run(main())
 "
 ```
 
-At $1/M input and 50% batch discount, `input_tokens × 775 × $0.0000005` is the input half of the bill. If it lands far above ~$15 total, stop and reconsider the 8,000-char cap before proceeding.
+`tools=` matters here: the ~2,490-char tool schema is repeated in all 775 requests, and omitting it from the probe undercounts the real input by roughly 2%. It must match the schema `tag_untagged` actually builds.
+
+At $1/M input and 50% batch discount, `input_tokens × 775 × $0.0000005` is the **input half only** — output tokens are extra and are not covered by this formula. If the input half alone lands far above ~$15 total, stop and reconsider the 8,000-char cap before proceeding.
 
 **3. Confirm the app still works on the old corpus.** `TAXONOMY_VERSION` is still 1 and nothing has been re-tagged, so search should behave exactly as before. This is the last checkpoint before the outage window opens.
 
@@ -1341,11 +1352,26 @@ asyncio.run(main())
 
 Baseline to beat: 88.3% no city, 81.7% no country, 43.3% unknown work_mode, 75% no skills, **100% no facets**. `no_facets` is the sharpest signal — it was 100% purely because compensation never reached the prompt, so if it has not moved, Task 3 is not doing what it should. Do not proceed until it has.
 
+`work_mode` has **no direct fix in this branch** — nothing here adds it to the prompt payload the way Task 3 did for compensation. It can only improve indirectly, via the fuller description now reaching the model (Task 4). Expect a smaller movement on `no_mode` than on the other four columns; that alone is not grounds to abort the run.
+
 **6. Tag the rest.** This is the outage window — search returns nothing from here until step 7 deploys.
 
+**The local, uncommitted `TAXONOMY_VERSION = 2` edit from step 4 must still be in place for this step.** If you're running from a clean checkout the constant reads `1`: `tag_untagged` will still match every never-tagged row (its `WHERE` clause is `taxonomy_version IS NULL OR < TAXONOMY_VERSION`), tag them, and stamp them `taxonomy_version = 1`. Task 8 then bumps the constant to `2`, which immediately invalidates every one of those rows again — the entire remaining budget gets spent a second time re-tagging jobs that were already tagged once this session.
+
+Run this repeatedly, not as the single uncapped call an earlier draft of this runbook had:
+
 ```bash
-cd apps/api && uv run python scripts/seed_jobs.py --boards 0
+cd apps/api && uv run python scripts/seed_jobs.py --boards 0 --max-tag 4000
 ```
+
+Repeat this exact command until a run's printed report shows `jobs_tagged=0` — that's the signal nothing pending is left.
+
+Why chunked rather than one uncapped call:
+- One submission for the full ~15,500-job corpus is roughly 775 requests at ~140 MB, against the Batches API's 256 MB per-submission ceiling, and holds on the order of 250 MB resident while it's built — headroom that's better not spent in one shot.
+- `tag_untagged` is idempotent (it only ever selects stale rows), so the loop needs no bookkeeping between iterations — a `--max-tag 200` run earlier only sampled 200 jobs and never built or submitted anything close to the full 775-request payload, so it did not exercise this size risk and should not be read as having mitigated it.
+- Chunking bounds the blast radius of a single polling failure to one chunk's worth of spend instead of the whole run.
+
+Each run logs a `submitted batch msgbatch_...` line at INFO — record that id for every chunk. If a run fails after a long wait, the failure may have happened during polling or result collection, *after* the batch was already submitted and billed; `structured_batch`'s docstring and the batch-processing-failure log line both say this explicitly. In that case, don't just rerun the same `--max-tag 4000` call — that resubmits and pays a second time for jobs that may already be tagged. Instead, look up the recorded `msgbatch_...` id (e.g. via the Anthropic console or `client.messages.batches.retrieve`) to see whether it actually completed before deciding whether a rerun is needed.
 
 **7. Land Task 8.** Regenerate the fixture, verify, commit, open the PR, merge, and let Railway deploy. Search comes back as the deploy completes.
 
